@@ -185,14 +185,25 @@ def _cmd_list(args) -> int:
 
 def _open_bridge(args):
     """Connect to the instrument. Imported lazily so the offline CLI never needs
-    python-rtmidi installed just to list a file."""
+    python-rtmidi installed just to list a file.
+
+    A ``--port`` selects the standard single-port rig. Asking for ``standard``
+    without one is refused rather than guessed at: picking "the first
+    bidirectional port" on a machine with several MIDI interfaces is how a
+    write ends up on the wrong instrument. ``auto`` autodetects.
+    """
     from k2kremote.midi_bridge import MidiBridge
 
-    if getattr(args, "port", None):
-        return MidiBridge.open(args.port)
-    if getattr(args, "rig", "auto") == "auto":
-        return MidiBridge.autodetect()
-    return MidiBridge.open_first()
+    port = getattr(args, "port", None)
+    if port:
+        return MidiBridge.standard(port)
+    rig = getattr(args, "rig", "auto")
+    if rig == "standard":
+        raise MacError(
+            "--rig standard needs --port NAME (there is no sensible default on a "
+            "multi-interface machine); use --rig auto to autodetect"
+        )
+    return MidiBridge.autodetect()
 
 
 def _cmd_live(args) -> int:

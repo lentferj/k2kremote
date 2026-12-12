@@ -303,3 +303,139 @@ def test_extract_will_not_overwrite_without_force(tmp_path, capsys, image):
 
     assert main(["extract", str(image), "\\BOOT.MAC", "-o", str(out), "--force"]) == 0
     assert out.read_bytes() != b"something the user still wants"
+
+
+# --- live/diff/push: bridge selection (no hardware) -------------------------
+
+
+def _install_fake_bridge(monkeypatch, *, read_payload=b"", writes=None):
+    """Install a fake k2kremote.midi_bridge module. No real port, no rtmidi."""
+    import sys
+    import types
+
+    class FakeBridge:
+        description = "fake:in -> fake:out"
+
+        def __init__(self):
+            self.stored = read_payload
+            self.closed = False
+
+        def read_macro_table(self, timeout=None):
+            return self.stored
+
+        def write_macro_table(self, data, name="Macro"):
+            if writes is not None:
+                writes.append(data)
+            self.stored = data
+            return object()  # DACK
+
+        def close(self):
+            self.closed = True
+
+    holder = {}
+
+    class FakeMidiBridge:
+        @classmethod
+        def standard(cls, port):
+            holder["standard"] = port
+            holder["bridge"] = FakeBridge()
+            return holder["bridge"]
+
+        @classmethod
+        def autodetect(cls):
+            holder["autodetect"] = True
+            holder["bridge"] = FakeBridge()
+            return holder["bridge"]
+
+    fake_mod = types.ModuleType("k2kremote.midi_bridge")
+    fake_mod.MidiBridge = FakeMidiBridge
+    monkeypatch.setitem(sys.modules, "k2kremote.midi_bridge", fake_mod)
+    return holder
+
+
+def _one_entry_mac(*, extra=b""):
+    from k2kmaced.macfile import MacroEntry, MacroTable, PramFile
+
+    pram = PramFile.for_macro(
+        MacroTable(
+            [MacroEntry(drive=1, bank=200, mode=3, path="\\", filename="A.KRZ", extra=extra)]
+        )
+    )
+    return pram.serialize(), pram.macro_table().serialize()
+
+
+def test_live_with_port_uses_standard(boot, capsys, monkeypatch):
+    _, live_payload = _one_entry_mac()
+    holder = _install_fake_bridge(monkeypatch, read_payload=live_payload)
+    assert main(["live", "--port", "FAKE"]) == 0
+    out = capsys.readouterr().out
+    assert holder["standard"] == "FAKE"
+    assert "autodetect" not in holder
+    assert "A.KRZ" in out
+
+
+def test_diff_with_port_uses_standard(boot, capsys, monkeypatch):
+    # Same table on both sides -> identical, exit 0.
+    from k2kmaced.macfile import MacroEntry, MacroTable, PramFile
+
+    pram = PramFile.for_macro(
+        MacroTable([MacroEntry(drive=1, bank=200, mode=3, path="\\", filename="A.KRZ")])
+    )
+    boot.write_bytes(pram.serialize())
+    holder = _install_fake_bridge(monkeypatch, read_payload=pram.macro_table().serialize())
+    assert main(["diff", str(boot), "--port", "FAKE"]) == 0
+    out = capsys.readouterr().out
+    assert holder["standard"] == "FAKE"
+    assert "identical" in out
+
+
+def test_live_standard_without_port_is_refused(capsys, monkeypatch):
+    holder = _install_fake_bridge(monkeypatch)
+    assert main(["live", "--rig", "standard"]) == 1
+    err = capsys.readouterr().err
+    assert "--rig standard needs --port NAME" in err
+    assert "standard" not in holder
+    assert "autodetect" not in holder
+
+
+def test_diff_standard_without_port_is_refused(boot, capsys, monkeypatch):
+    holder = _install_fake_bridge(monkeypatch)
+    assert main(["diff", str(boot), "--rig", "standard"]) == 1
+    err = capsys.readouterr().err
+    assert "--rig standard needs --port NAME" in err
+    assert "standard" not in holder
+    assert "autodetect" not in holder
+
+
+def test_push_differs_only_in_extra_actually_writes(tmp_path, capsys, monkeypatch):
+    """A table that differs only in the selected-object list must be pushed.
+
+    Before the fix diff() compared only the rendered display, so two entries
+    with different extra bytes but the same text looked identical and push
+    printed "already identical — nothing to write" and never wrote.
+    """
+    from k2kmaced.macfile import MacroEntry, MacroTable, PramFile
+
+    live_entry = MacroEntry(
+        drive=1, bank=200, mode=3, path="\\", filename="A.KRZ", extra=b"\x00\x01"
+    )
+    want_entry = MacroEntry(
+        drive=1, bank=200, mode=3, path="\\", filename="A.KRZ", extra=b"\x00\x02"
+    )
+    # Same rendered text, different object-list bytes.
+    assert live_entry.display() == want_entry.display()
+
+    source = tmp_path / "WANT.MAC"
+    source.write_bytes(PramFile.for_macro(MacroTable([want_entry])).serialize())
+    live_payload = MacroTable([live_entry]).serialize()
+
+    writes = []
+    holder = _install_fake_bridge(monkeypatch, read_payload=live_payload, writes=writes)
+    backup = tmp_path / "backup.bin"
+    rc = main(["push", str(source), "--port", "FAKE", "--yes", "--backup", str(backup)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert holder["standard"] == "FAKE"
+    assert "already identical" not in out
+    assert len(writes) == 1
+    assert writes[0] == MacroTable([want_entry]).serialize()
