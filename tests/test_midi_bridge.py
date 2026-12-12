@@ -1444,6 +1444,51 @@ def test_a_reply_of_the_wrong_class_is_not_served_as_an_answer():
         )
 
 
+def test_screen_read_skips_an_unsolicited_panel_event():
+    """A front-panel press during an ALLTEXT wait is traffic, not the screen.
+
+    AllText declared no `_response_classes`, so the vendored matcher accepted
+    ANY decoded message: with XMIT Bttns on, a PANEL arriving mid-request was
+    returned as the screen contents, and the real SCREENREPLY stayed queued for
+    the next request -- the stale-buffer failure the monitor's own docstring
+    warns about.
+    """
+    from k2000.definitions import Button, ButtonEventType
+    from k2000.messages import ButtonEvent, Panel, ScreenReply
+
+    press = Panel([ButtonEvent(ButtonEventType.Down, Button.Enter, 63)]).encode()
+    screen = ScreenReply.from_screen_contents("ProgramMode").encode()
+    bridge = MidiBridge(_real_client([press, screen]), "stub")
+    bridge.timeout = 0.2
+
+    text = bridge.get_screen_text()
+
+    assert text.split("\n")[0].rstrip() == "ProgramMode"
+    assert "Panel" not in text
+    # the Panel was consumed and skipped, not left for the next request
+    assert bridge.client.midi_in.get_message() is None
+
+
+def test_graphics_read_skips_an_unsolicited_panel_event():
+    """GETGRAPHICS must skip the same Panel.
+
+    It used to hand the Panel to `to_pixel_array()`, which raises because a
+    Panel carries no pixel data.
+    """
+    from k2000.definitions import Button, ButtonEventType
+    from k2000.messages import ButtonEvent, Panel, ScreenReply
+
+    press = Panel([ButtonEvent(ButtonEventType.Down, Button.Enter, 63)]).encode()
+    plane = ScreenReply(b"\x00" * 2561).encode()
+    bridge = MidiBridge(_real_client([press, plane]), "stub")
+    bridge.timeout = 0.2
+
+    pixels = bridge.get_graphics()
+
+    assert pixels.shape == (240, 64)
+    assert bridge.client.midi_in.get_message() is None
+
+
 def test_poll_panel_sees_a_press_and_drains_everything_else():
     """The RX-drain loop had no direct coverage at all."""
     from k2000.definitions import Button, ButtonEventType, ObjectType

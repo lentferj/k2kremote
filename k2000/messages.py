@@ -936,6 +936,19 @@ class ScreenReply(SysexMessage):
         return cls(b"".join(encoded_data) + b"\x00")
 
 
+# k2kremote: SCREENREPLY answers every screen read -- the 321-byte text plane,
+# the 2561-byte graphics plane, and the one-row parameter name/value replies.
+# Without a declared response class the vendored matcher accepts ANY decoded
+# message, so with XMIT Bttns on an unsolicited PANEL event satisfied an
+# ALLTEXT request and was returned as the screen contents, leaving the real
+# reply queued for the next request. Declared here because ScreenReply is
+# defined below the request classes.
+AllText._response_classes = [ScreenReply]
+GetGraphics._response_classes = [ScreenReply]
+ParameterName._response_classes = [ScreenReply]
+ParameterValue._response_classes = [ScreenReply]
+
+
 # Don't just get all subclasses naïvely: Attrs does some magic that means
 # the result of __subclasses__ will return the objects before Attrs has
 # done the requisite magic on them.
