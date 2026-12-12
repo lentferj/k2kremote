@@ -331,6 +331,14 @@ def test_a_remembered_channel_is_used_when_the_option_is_absent(tmp_path: Any) -
     assert appmod.resolve_config(args).channel == 2
 
 
+def test_long_help_documents_the_program_browser_and_the_new_flags() -> None:
+    """--long-help is the prose manual; a feature missing there is undiscoverable."""
+    from k2kremote import app as appmod
+
+    for token in ("Ctrl+b", "--scan", "--channel"):
+        assert token in appmod.LONG_HELP, token
+
+
 @pytest.mark.parametrize("extra", [["--port", "X"], ["--rig", "standard"]])
 def test_scan_refuses_an_explicit_connection(extra: Any, capsys: Any) -> None:
     from k2kremote import app as appmod

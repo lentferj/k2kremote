@@ -3042,6 +3042,15 @@ CONNECTING
       k2kremote --port "Your Port" --save-config
       k2kremote                     # reuses config.toml
 
+  Re-probe every port and remember what answered (one port becomes the standard
+  rig, two become the split rig):
+      k2kremote --scan
+
+  Pick the MIDI channel (1-16) that Bank Select / Program Change use. It is
+  remembered in config.toml as soon as it is given, independent of
+  --save-config:
+      k2kremote --channel 3
+
 RENDER MODES (press F10 to cycle: auto -> braille -> blocks -> text -> image)
   - auto    On a graphics-capable terminal shows the image for graphics pages and
             text for text pages; otherwise picks braille/text per page.
@@ -3094,6 +3103,13 @@ CONTROLS (your keyboard drives the K2000's front panel)
                    as Enter; --alt-keys offers Ctrl+u.)
   F10              Cycle render mode.       (alternate: Ctrl+v)
   F12              Save the current screen as a PNG.   (alternate: Ctrl+g)
+  Ctrl+b           Program browser: list the programs the instrument holds now
+                   (bank, id, name, PC, RAM/ROM) and select one by Bank Select +
+                   Program Change on --channel. Enter selects and keeps the
+                   browser open; Esc closes and resumes the mirror. / filters,
+                   s cycles the sort, r re-lists. Read-only: nothing is saved.
+                   Refused while the mirror is paused (yours or a disk op's) or
+                   a confirmation screen is up — resume with p first.
   Alt+x            PANIC — MIDI all-notes-off on all 16 channels.
   p                Pause / resume the mirror (stop all MIDI traffic). Universal
                    resume: lifts a manual, disk-op, or confirm-screen pause.
