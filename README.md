@@ -746,7 +746,7 @@ prose manual (setup, terminals, controls, safety).
 |---|---|---|
 | `--rig {auto,standard}` | `standard` | How to find the K2000: `standard` uses one bidirectional MIDI port; `auto` probes every port for a K2000 that answers SysEx. |
 | `--port NAME` | — | Exact MIDI port name to use (implies `--rig standard`). List names with `python -m k2kremote.midi_bridge ports`. |
-| `--scan` | off | Re-probe every MIDI port and remember what answered in `--config`: one port becomes the standard rig, two become the split rig. Refuses an explicit `--port` or `--rig`. |
+| `--scan` | off | Re-probe every MIDI port and remember what answered in `--config`: one port becomes the standard rig, two become the split rig. Refuses an explicit `--port`, `--rig` or `--demo` (the last opens no ports, so there is nothing to probe). |
 | `--channel N` | remembered, else `1` | MIDI channel for Program Change, 1–16. Remembered in `--config` as soon as it is given, independent of `--save-config`. |
 | `--config FILE` | `config.toml` | TOML file remembering the port/rig/channel selection (ignored if absent). |
 | `--save-config` | off | Write the effective port/rig selection to `--config`, so later runs need no flags. |

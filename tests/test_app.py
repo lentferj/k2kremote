@@ -2075,3 +2075,50 @@ async def test_program_browser_pause_semantics():
         await pilot.press("escape")
         await pilot.pause()
         assert worker2.paused is True
+
+
+@pytest.mark.asyncio
+async def test_borrowing_the_wire_keeps_a_user_pause_reason():
+    """A held pause keeps its own label.
+
+    Closing the browser refuses to lift a user's `p` (or a disk op's pause), so
+    if borrowing the wire relabelled the pause as "program browser", that stale
+    label would stay on the title bar for good.
+    """
+    from k2kremote.app import K2KRemoteApp
+
+    class StubWorker:
+        def __init__(self):
+            self.paused = False
+
+        def set_paused(self, p):
+            self.paused = p
+
+        def device_op(self, fn, on_result):
+            pass
+
+        def force_refresh(self):
+            pass
+
+        def set_prioritize_graphics(self, on):
+            pass
+
+        def stop(self):
+            pass
+
+        @property
+        def danger(self):
+            return False
+
+    app = K2KRemoteApp(demo=True)
+    app._worker = StubWorker()
+    app._user_held_pause = True
+    app._pause_reason = "manual"
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.master_apply("program browser", lambda bridge: None, lambda r, e: None)
+        await pilot.pause()
+
+    assert app._pause_reason == "manual"
+    assert app._worker.paused is True

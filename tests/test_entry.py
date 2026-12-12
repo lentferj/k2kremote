@@ -245,13 +245,56 @@ def test_channel_is_1_based_on_the_cli_and_0_based_on_the_wire(
     args = appmod.build_parser().parse_args(
         ["--channel", "3", "--rig", "auto", "--config", str(path)]
     )
-    assert appmod.resolve_config(args).channel == 2  # 1-based option -> wire value
+    config = appmod.resolve_config(args)
+    assert config.channel == 2  # 1-based option -> wire value
     assert appmod._build_bridge(args) == "BRIDGE"
+    # main() persists the channel; _build_bridge no longer does, so --demo
+    # (which never builds a bridge) can too.
+    appmod._remember_channel_if_given(args, config)
 
     saved = BridgeConfig.load(str(path))
     assert saved.channel == 2
     assert saved.rig == "standard", "the transient --rig auto must not be frozen"
     assert Settings("k2kremote").load_channel(str(path)) == 2
+
+
+def test_demo_still_remembers_an_explicit_channel(tmp_path: Any, monkeypatch: Any) -> None:
+    """A --channel typed on a demo run must survive to the next real session."""
+    from k2kremote import app as appmod
+    from vinsynlib.config import Settings
+
+    built = []
+
+    class _FakeApp:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            built.append(kwargs)
+
+        def run(self) -> None:
+            pass
+
+    monkeypatch.setattr(appmod, "K2KRemoteApp", _FakeApp)
+
+    def _no_bridge(args: Any) -> None:
+        raise AssertionError("--demo built a bridge")
+
+    monkeypatch.setattr(appmod, "_build_bridge", _no_bridge)
+    path = tmp_path / "config.toml"
+
+    appmod.main(["--demo", "--channel", "5", "--config", str(path)])
+
+    assert Settings("k2kremote").load_channel(str(path)) == 4
+    assert built[0]["channel"] == 4, "the app must still see the 0-based channel"
+
+
+def test_scan_refuses_demo(capsys: Any) -> None:
+    """--demo opens no ports, so a probe cannot run: do not pretend it did."""
+    from k2kremote import app as appmod
+
+    with pytest.raises(SystemExit) as caught:
+        appmod.main(["--scan", "--demo"])
+    assert caught.value.code == 2
+    assert "--demo" in capsys.readouterr().err
 
 
 def test_a_remembered_channel_is_used_when_the_option_is_absent(tmp_path: Any) -> None:

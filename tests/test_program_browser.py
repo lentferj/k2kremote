@@ -386,3 +386,26 @@ async def test_stale_generation_guard():
         screen._census_bank(0, old_gen)
         await pilot.pause()
         assert len(bridge.list_calls) == before
+
+
+@pytest.mark.asyncio
+async def test_final_count_states_the_filtered_subset():
+    """The tally must not contradict the rows on screen while a filter is on."""
+    programs = [
+        Info(ObjectType.Program, 100, 512, False, "Alpha          "),
+        Info(ObjectType.Program, 200, 512, True, "Beta           "),
+    ]
+    banks = {1: [programs[0]], 2: [programs[1]]}
+    app = Harness(bridge=FakeBridge(banks=banks))
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        assert "2 program(s) listed" in str(screen._status.content)
+
+        screen._filter_input.value = "alpha"
+        await pilot.pause()
+        screen.action_refresh()
+        assert await _wait_census(pilot, screen)
+
+    status = str(screen._status.content)
+    assert "2 program(s) listed (1 shown)" in status

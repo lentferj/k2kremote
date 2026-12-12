@@ -1457,6 +1457,18 @@ class MidiBridge:
 _SETTINGS = Settings("k2kremote")
 
 
+def remember_channel(channel: int, path: str) -> None:
+    """Persist only the channel, through the same validated accessor the config reads.
+
+    ``BridgeConfig.save`` writes the whole connection selection; a caller that
+    was only given ``--channel`` must not freeze this launch's rig/port into the
+    file. Routing through this module's one ``Settings`` instance keeps the
+    application id in a single place, so a rename cannot leave a second copy
+    pointing at a different cache.
+    """
+    _SETTINGS.save_channel(channel, path)
+
+
 class BridgeConfig:
     """The saved port selection and rig mode, persisted to ``config.toml``.
 

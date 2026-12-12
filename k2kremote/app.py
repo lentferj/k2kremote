@@ -74,7 +74,6 @@ from vinsynlib.cli import (
     make_parser,
     validate_common,
 )
-from vinsynlib.config import Settings
 from vinsynlib.keys import wrap_blocks
 from vinsynlib.midi import install_clean_exit
 from vinsynlib.ui.hints import KeyHints as _KeyHints
@@ -2445,19 +2444,28 @@ class K2KRemoteApp(WorkerDelivery, App):
         self.push_screen(MasterFunctionScreen())
 
     def master_apply(self, summary: str, thunk, on_result) -> None:
-        """Fire a destructive Master op, auto-pausing the mirror around it.
+        """Borrow the wire: pause the mirror, run one op, deliver on the UI thread.
 
-        The op rewrites the object database, so we pause first (no heartbeat/settle
-        follows) and leave the mirror paused — the user resumes with ``p`` once the
-        K2000 has finished. ``on_result(info, error)`` always runs on the UI thread.
+        The original caller was the destructive Master utilities, which leave
+        the mirror paused afterwards -- the K2000 may still be chewing, and the
+        user resumes with ``p``. But the mechanics are the same for any screen
+        that needs the worker to itself for a moment (a directory listing, the
+        macro table, the program browser's census or a program change), so
+        ``summary`` is the caller's own words and the caller resumes via
+        :meth:`resume_mirror` on the way out. ``on_result(result, error)``
+        always runs on the UI thread.
         """
         if self._worker is None:
             on_result(None, "no device connected")
             return
         # The caller's own words, not a fixed label: the title bar reads
         # "PAUSED · macro save" rather than "master op" for something that is
-        # not a Master utility at all.
-        self._pause_reason = summary or "device op"
+        # not a Master utility at all. A pause the *user* holds keeps its own
+        # reason: borrowing the wire must not relabel their `p` (or the disk-op
+        # pause) as this screen's, because closing refuses to lift those and
+        # the stale label would then stay up for good.
+        if not self._user_held_pause:
+            self._pause_reason = summary or "device op"
         self._worker.set_paused(True)
         self.query_one("#titlebar", Static).update(self._titlebar_text())
         self._worker.device_op(thunk, lambda r, e: self._deliver_from_worker(on_result, r, e))
@@ -2857,7 +2865,22 @@ def _remember_channel(channel: int, path: str) -> None:
     channel goes through the library's validated accessor, the same one that
     reads it and refuses a hand-edited ``channel = true``.
     """
-    Settings("k2kremote").save_channel(channel, path)
+    from k2kremote.midi_bridge import remember_channel
+
+    remember_channel(channel, path)
+
+
+def _remember_channel_if_given(args, config) -> None:
+    """Persist ``--channel`` as soon as it is given, whether a bridge opens or not.
+
+    ``--demo`` mostly exists to run without hardware, but it is still a run
+    with a command line: a channel typed there must not be silently dropped and
+    then revert the next real session to the old one. The write is a local
+    preference, independent of ``--save-config`` and of any MIDI port.
+    """
+    if getattr(args, "channel", None) is None:
+        return
+    _remember_channel(config.channel, args.config or DEFAULT_CONFIG_PATH)
 
 
 def _build_bridge(args):
@@ -2907,8 +2930,6 @@ def _build_bridge(args):
         if args.save_config:
             config.save(path)
 
-    if getattr(args, "channel", None) is not None:
-        _remember_channel(config.channel, path)
     return bridge
 
 
@@ -3269,6 +3290,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--scan re-probes the MIDI ports; drop --port")
     if args.scan and args.rig is not None:
         parser.error("--scan re-probes the MIDI ports; drop --rig")
+    if args.scan and args.demo:
+        # --demo opens no ports, so the probe the flag asks for cannot happen.
+        # Accepting it would teach the user the flag worked when it never ran.
+        parser.error("--scan needs a MIDI connection; drop --demo")
     if args.print_size:
         cols, rows = startup_size()
         print(f"{cols}x{rows}")
@@ -3289,7 +3314,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Effective 0-based channel for the program browser. resolve_config is
     # read-only, so a second call here (``_build_bridge`` resolves internally)
     # is safe and keeps ``_build_bridge(args)`` a one-argument call.
-    channel = resolve_config(args).channel
+    config = resolve_config(args)
+    channel = config.channel
+    # Remembered here, not in _build_bridge: --demo never builds a bridge, and
+    # a channel given on a demo run must still be the next run's channel.
+    _remember_channel_if_given(args, config)
     app = K2KRemoteApp(
         bridge=bridge,
         demo=args.demo,

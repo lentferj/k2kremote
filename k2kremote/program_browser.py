@@ -418,7 +418,13 @@ class ProgramBrowserScreen(ModalScreen):
             self._census_bank(next_bank, generation)
         else:
             count = len(self._programs_by_id)
-            self._set_status(self._with_notes(f"{count} program(s) listed"))
+            # The table may be filtered: say how many rows that is, so the
+            # number in the status cannot contradict what is on screen.
+            shown = len(self._visible_programs())
+            tally = f"{count} program(s) listed"
+            if shown != count:
+                tally += f" ({shown} shown)"
+            self._set_status(self._with_notes(tally))
             # The last rebuild has already restored the anchor if the
             # program is still there; either way it must not leak into the
             # next ordinary rebuild (a filter change, say) as a stale
