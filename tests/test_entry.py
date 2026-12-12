@@ -207,3 +207,116 @@ def test_a_pre_release_at_the_floor_is_not_called_too_old() -> None:
     assert entry._release_parts("0.4rc1", 3) == (0, 4, 0)
     assert entry._release_parts("0.4", 3) == (0, 4, 0)
     assert entry._release_parts("0.1.x", 3) is None
+
+
+# --- the app's --channel / --scan wiring -------------------------------------
+# All synthetic: MidiBridge is monkeypatched, so no MIDI port is ever opened.
+
+
+@pytest.mark.parametrize("channel", ["0", "17"])
+def test_a_channel_outside_1_to_16_is_refused_before_any_port(
+    channel: str, monkeypatch: Any
+) -> None:
+    """The option is 1-16; a bad value costs a message, not a port."""
+    from k2kremote import app as appmod
+
+    def no_bridge(args: Any) -> None:
+        raise AssertionError("a bridge was built for an invalid channel")
+
+    monkeypatch.setattr(appmod, "_build_bridge", no_bridge)
+    with pytest.raises(SystemExit) as caught:
+        appmod.main(["--channel", channel])
+    assert caught.value.code
+    assert "1-16" in str(caught.value.code)
+
+
+def test_channel_is_1_based_on_the_cli_and_0_based_on_the_wire(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """--channel 3 is wire channel 2, and only that key is remembered."""
+    from k2kremote import app as appmod
+    from k2kremote.midi_bridge import BridgeConfig, MidiBridge
+    from vinsynlib.config import Settings
+
+    monkeypatch.setattr(MidiBridge, "from_config", staticmethod(lambda config, *, gap: "BRIDGE"))
+    path = tmp_path / "config.toml"
+    BridgeConfig(rig="standard", port="Saved Port").save(str(path))
+
+    args = appmod.build_parser().parse_args(
+        ["--channel", "3", "--rig", "auto", "--config", str(path)]
+    )
+    assert appmod.resolve_config(args).channel == 2  # 1-based option -> wire value
+    assert appmod._build_bridge(args) == "BRIDGE"
+
+    saved = BridgeConfig.load(str(path))
+    assert saved.channel == 2
+    assert saved.rig == "standard", "the transient --rig auto must not be frozen"
+    assert Settings("k2kremote").load_channel(str(path)) == 2
+
+
+def test_a_remembered_channel_is_used_when_the_option_is_absent(tmp_path: Any) -> None:
+    from k2kremote import app as appmod
+    from vinsynlib.config import Settings
+
+    path = tmp_path / "config.toml"
+    Settings("k2kremote").save_channel(2, str(path))
+    args = appmod.build_parser().parse_args(["--config", str(path)])
+    assert appmod.resolve_config(args).channel == 2
+
+
+@pytest.mark.parametrize("extra", [["--port", "X"], ["--rig", "standard"]])
+def test_scan_refuses_an_explicit_connection(extra: Any, capsys: Any) -> None:
+    from k2kremote import app as appmod
+
+    with pytest.raises(SystemExit) as caught:
+        appmod.main(["--scan", *extra])
+    assert caught.value.code == 2
+    err = capsys.readouterr().err
+    assert "--scan" in err
+    assert extra[0] in err
+
+
+@pytest.mark.parametrize(
+    ("send", "recv"),
+    [
+        ("Port A", "Port A"),
+        ("Out A", "In B"),
+    ],
+)
+def test_scan_probes_and_remembers_the_discovered_connection(
+    tmp_path: Any,
+    monkeypatch: Any,
+    capsys: Any,
+    send: str,
+    recv: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from k2kremote import app as appmod
+    from k2kremote.midi_bridge import SEND_GAP, BridgeConfig, MidiBridge
+
+    seen = {}
+
+    def fake_autodetect(cls, *, gap, device_id, on_try=None):
+        seen["gap"] = gap
+        seen["device_id"] = device_id
+        on_try("candidate port")
+        return SimpleNamespace(send_port=send, recv_port=recv)
+
+    monkeypatch.setattr(MidiBridge, "autodetect", classmethod(fake_autodetect))
+    path = tmp_path / "config.toml"
+    args = appmod.build_parser().parse_args(["--scan", "--config", str(path)])
+    bridge = appmod._build_bridge(args)
+
+    assert bridge.send_port == send
+    assert seen["gap"] == SEND_GAP
+    assert "trying candidate port" in capsys.readouterr().err
+
+    saved = BridgeConfig.load(str(path))
+    if send == recv:
+        assert saved.rig == "standard"
+        assert saved.port == send
+    else:
+        assert saved.rig == "split"
+        assert saved.send_port == send
+        assert saved.recv_iface == recv

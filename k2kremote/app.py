@@ -66,7 +66,14 @@ from k2000.definitions import Button, ObjectType
 from k2kremote import braille, keymap, name_cursor, screenshot, text_entry
 from k2kremote.name_cursor import NameCursor
 from k2kremote.refresh import Frame, RefreshWorker
-from vinsynlib.cli import add_common_arguments, append_flag_help, make_parser
+from vinsynlib.cli import (
+    add_common_arguments,
+    append_flag_help,
+    channel_of,
+    make_parser,
+    validate_common,
+)
+from vinsynlib.config import Settings
 from vinsynlib.keys import wrap_blocks
 from vinsynlib.midi import install_clean_exit
 from vinsynlib.ui.hints import KeyHints as _KeyHints
@@ -2805,33 +2812,84 @@ def resolve_config(args):
     if os.path.exists(path):
         config = BridgeConfig.load(path)
 
-    if args.rig == "auto":
-        config.rig = args.rig
+    # ``--rig`` defaults to None, meaning "standard, or whatever the file says":
+    # argparse cannot tell an absent flag from an explicit ``--rig standard``
+    # otherwise, and ``--scan`` has to be able to refuse the explicit one.
+    rig = getattr(args, "rig", None)
+    if getattr(args, "scan", False):
+        config.rig = "auto"  # this launch re-probes; do not trust the file
+    elif rig is not None:
+        config.rig = rig
     if args.port:
         config.rig = "standard"
         config.port = args.port
+    # The option is 1-based (1-16) and the wire value is 0-based: passing
+    # ``args.channel`` straight to ``0xC0 |`` is off by one with no error, so
+    # the conversion goes through the library's one implementation.
+    config.channel = channel_of(args, default=config.channel)
     return config
+
+
+def _remember_channel(channel: int, path: str) -> None:
+    """Persist only the channel, independent of ``--save-config``.
+
+    Not ``BridgeConfig.save``: that would also write this launch's rig/port,
+    freezing a transient ``--rig auto`` (or ``--scan``) into the file. The
+    channel goes through the library's validated accessor, the same one that
+    reads it and refuses a hand-edited ``channel = true``.
+    """
+    Settings("k2kremote").save_channel(channel, path)
 
 
 def _build_bridge(args):
     from k2kremote.midi_bridge import MidiBridge, SEND_GAP, bidirectional_ports
 
     config = resolve_config(args)
-    # Standard rig with no remembered port: fall back to the first bidirectional
-    # port so first-run-without-config still works. (auto needs no port.)
-    if config.rig == "standard" and not config.port:
-        candidates = bidirectional_ports()
-        if not candidates:
-            sys.exit("no MIDI port found; pass --port NAME, --rig auto, or --demo")
-        config.port = candidates[0]
-
+    path = args.config or DEFAULT_CONFIG_PATH
     gap = args.sysex_interval / 1000.0 if args.sysex_interval is not None else SEND_GAP
-    try:
-        bridge = MidiBridge.from_config(config, gap=gap)
-    except RuntimeError as exc:
-        sys.exit(str(exc))
-    if args.save_config:
-        config.save(args.config or DEFAULT_CONFIG_PATH)
+
+    if getattr(args, "scan", False):
+        # --scan means "probe now and remember what answered", so the
+        # remembered port (and the first-bidirectional-port fallback) is not
+        # consulted. autodetect, not from_config: the discovered names are
+        # attributes only the constructor has.
+        try:
+            bridge = MidiBridge.autodetect(
+                gap=gap,
+                device_id=config.device_id,
+                on_try=lambda name: print(f"  trying {name} …", file=sys.stderr),
+            )
+        except RuntimeError as exc:
+            sys.exit(str(exc))
+        if bridge.send_port == bridge.recv_port:
+            config.rig = "standard"
+            config.port = bridge.send_port
+        else:
+            config.rig = "split"
+            config.send_port = bridge.send_port
+            # autodetect reports the exact input port name; it is a valid
+            # substring for the split rig's merged receiver.
+            config.recv_iface = bridge.recv_port
+        config.save(path)
+    else:
+        # Standard rig with no remembered port: fall back to the first
+        # bidirectional port so first-run-without-config still works. (auto
+        # needs no port.)
+        if config.rig == "standard" and not config.port:
+            candidates = bidirectional_ports()
+            if not candidates:
+                sys.exit("no MIDI port found; pass --port NAME, --rig auto, or --demo")
+            config.port = candidates[0]
+
+        try:
+            bridge = MidiBridge.from_config(config, gap=gap)
+        except RuntimeError as exc:
+            sys.exit(str(exc))
+        if args.save_config:
+            config.save(path)
+
+    if getattr(args, "channel", None) is not None:
+        _remember_channel(config.channel, path)
     return bridge
 
 
@@ -3029,12 +3087,10 @@ SAFETY — USE AT YOUR OWN RISK
 def build_parser() -> argparse.ArgumentParser:
     """The command line, built the family's way.
 
-    The shared options (--port, --config, --demo) come from
-    :func:`vinsynlib.cli.add_common_arguments`, so they carry the family's
-    names and help text; every option below is this program's own and is
-    unchanged. This program offers none of the family's numeric options -- no
-    --channel, --device-id or --timeout -- so there is nothing for
-    :func:`vinsynlib.cli.validate_common` to range-check.
+    The shared options (--port, --scan, --channel, --config, --demo) come from
+    :func:`vinsynlib.cli.add_common_arguments`, so they carry the family's names
+    and help text; every option below is this program's own and is unchanged.
+    :func:`vinsynlib.cli.validate_common` range-checks ``--channel`` (1-16).
     """
     parser = make_parser(
         "k2kremote",
@@ -3045,7 +3101,7 @@ def build_parser() -> argparse.ArgumentParser:
         "controls, and safety). Inside the app, F1-F6 are the live soft keys; "
         "press Ctrl+r to refresh and Alt+x to panic.",
     )
-    add_common_arguments(parser, port=True, channel=False, demo=True, config=True)
+    add_common_arguments(parser, port=True, channel=True, scan=True, demo=True, config=True)
     # One thing this tool has to add to the family's --port: naming one skips
     # the probe, and this is where the names come from. Appended rather than
     # rewritten, so the family's wording stays the prefix.
@@ -3058,7 +3114,7 @@ def build_parser() -> argparse.ArgumentParser:
     conn.add_argument(
         "--rig",
         choices=["auto", "standard"],
-        default="standard",
+        default=None,
         help="how to find the K2000: 'standard' (default) uses one "
         "bidirectional MIDI port; 'auto' probes every port for a "
         "K2000 that answers SysEx",
@@ -3186,7 +3242,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    # Range-check the shared numeric options before anything opens a port.
+    validate_common(args, channel_names=("channel",))
+    if args.scan and args.port:
+        parser.error("--scan re-probes the MIDI ports; drop --port")
+    if args.scan and args.rig is not None:
+        parser.error("--scan re-probes the MIDI ports; drop --rig")
     if args.print_size:
         cols, rows = startup_size()
         print(f"{cols}x{rows}")

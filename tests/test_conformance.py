@@ -49,16 +49,19 @@ def _subparsers(parser: argparse.ArgumentParser) -> dict:
 
 
 def test_the_mirror_offers_the_shared_flags_it_has() -> None:
-    """--port, --config and --demo, worded the family's way.
+    """--port, --scan, --channel, --config and --demo, worded the family's way.
 
-    The options this program does NOT have are named as forbidden rather than
+    ``--channel`` and ``--scan`` were forbidden here until the program gained a
+    concept for them: the program-change browser sends on a real MIDI channel,
+    and ``--scan`` is the family's "re-probe and remember the ports" flag. The
+    options this program still does NOT have are named as forbidden rather than
     left out: that is the assertion that a future change cannot quietly add a
-    --channel or a --favorites it has no concept for.
+    --favorites or a --timeout it has no concept for.
     """
     problems = conformance.check_flags(
         mirror_app.build_parser(),
-        required=("port", "config", "demo"),
-        forbidden=("scan", "channel", "device-id", "favorites", "timeout"),
+        required=("port", "config", "demo", "channel", "scan"),
+        forbidden=("device-id", "favorites", "timeout"),
     )
     assert not problems, "\n".join(problems)
 
