@@ -10584,13 +10584,19 @@ whole screen as "the selection". The app is not exposed to this (every app path
 goes through `_ask`); probes that call the client directly must drain first, as
 `p41` did and `p46` now does in `drain()`.
 
-**0x16's spelling of the selection is not fixed.** `p41` recorded
+**0x16's separator varies, and now lives in one parser.** `p41` recorded
 `'<id>*<name>'` (`200*Med. RainStick 1`); on this bench it answered
-`'3 BriteGrand'` — id, space, name, no `*`. Both carry the two fields the check
-needs, so `p46` accepts either separator and requires *both* id and name to
-agree. Whatever the `*` marks, treating its absence as "not a ProgramMode
-selection" would be a false failure; treating a different id as success would
-be the real trap.
+`'3 BriteGrand'` — id, space, name, no `*`. `p41`'s guard required the `*`, so
+it would have refused every take on this instrument; that is the bug this run
+exposed. The split moved to `probes.hw.parse_program_selection`, which accepts
+either separator, and both probes use it: `p46` for its read-back and `p41` for
+`confirm_selection`. Requiring one spelling is a false failure; accepting a
+different id is the real trap, so both id and name still have to agree.
+
+The `*` is only attested on the `CHANLS` page's `Program` row (§28), never on a
+measured ProgramMode reply, so whether it marks a page, a value form, or some
+state neither probe controlled is unknown — and the parser does not need to
+know.
 
 **Still synthetic-only:** the browser UI itself (`Ctrl+b`, filter, sort, cursor,
 pause refusals) and the `DIRBANK 127` all-bank sweep, which the browser

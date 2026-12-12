@@ -14,9 +14,12 @@ already cost this collaboration real time tonight, in different disguises on
 different machines:
 
 * **Selection is confirmed by the DEVICE, never inferred from audio.**
-  SysEx 0x16 (ParameterValue) in plain ProgramMode answers "<id>*<name>", which
-  is checked against what was just selected before a single note is played. A
-  Program Change the K2000 silently ignored would otherwise produce two
+  SysEx 0x16 (ParameterValue) in plain ProgramMode answers the selected program
+  (`'3 BriteGrand'` on this unit; `'<id>*<name>'` was recorded earlier), and it
+  is checked against what was just selected before a single note is played. The
+  split lives in `probes.hw.parse_program_selection`, which accepts both
+  spellings -- requiring the `*` would fail on an instrument that uses a space.
+  A Program Change the K2000 silently ignored would otherwise produce two
   identical takes filed under different names -- exactly the trap eosed hit.
 * **Every take is checked for lift OVER ITS OWN PRE-ROLL, not "did it clip."**
   Silence never clips, so a clipping check alone passes a dropped note. Each
@@ -35,7 +38,7 @@ import wave
 
 import numpy as np
 
-from probes.hw import connect
+from probes.hw import connect, parse_program_selection
 from probes.jack_ports import connect_capture
 from probes.p36_filter_fields import select_program
 
@@ -119,23 +122,24 @@ def write_wav(path, channels, rate):
 def confirm_selection(bridge, expected_id: int, expected_name: str) -> None:
     """Ask the DEVICE what is selected. Raise rather than assume.
 
-    SysEx 0x16 in plain ProgramMode answers "<id>*<name>", e.g.
-    '200*Med. RainStick 1' -- both the id and the name in one message, so this
-    checks both rather than trusting a Program Change was received at all.
+    SysEx 0x16 in plain ProgramMode answers the selected program -- both its id
+    and its name in one message, so this checks both rather than trusting a
+    Program Change was received at all. Two spellings have been seen
+    (`'3 BriteGrand'` with a space, `'200*Med. RainStick 1'` with a `*`); the
+    split is shared with `probes/p46` through `parse_program_selection` so this
+    guard cannot fail on the separator alone.
     """
     reply = bridge.client.get_current_parameter_value().strip()
-    if "*" not in reply:
-        raise GuardFailed(
-            f"expected '{expected_id}*{expected_name}', device answered "
-            f"{reply!r} -- no '*' separator, cannot parse a selection at all"
-        )
-    shown_id, _, shown_name = reply.partition("*")
-    ok_id = shown_id.strip() == str(expected_id)
-    ok_name = shown_name.strip() == expected_name.strip()
+    try:
+        shown_id, shown_name = parse_program_selection(reply)
+    except ValueError as exc:
+        raise GuardFailed(f"{exc} (device answered {reply!r})") from exc
+    ok_id = shown_id == expected_id
+    ok_name = shown_name == expected_name.strip()
     if not (ok_id and ok_name):
         raise GuardFailed(
             f"selection mismatch: asked for {expected_id} {expected_name!r}, "
-            f"device shows id={shown_id.strip()!r} name={shown_name.strip()!r} "
+            f"device shows id={shown_id!r} name={shown_name!r} "
             f"-- the Program Change was not received as sent"
         )
 

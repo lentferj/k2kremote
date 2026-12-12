@@ -16,8 +16,9 @@ This probe closes that gap with the device as the arbiter:
   1. census every bank with the same call the browser uses, and report what is
      resident (this also exercises `list_bank` per bank and its EndOfBank flag);
   2. for one resident program per bank, send the browser's selection and read
-     the result back from the DEVICE (SysEx 0x16 answers `<id>*<name>` in plain
-     ProgramMode -- the guard `p41` uses), comparing both id and name;
+     the result back from the DEVICE (SysEx 0x16 answers the selected program in
+     plain ProgramMode -- `'3 BriteGrand'` here, p41 recorded `<id>*<name>`, and
+     `probes.hw.parse_program_selection` accepts either), comparing id and name;
   3. prove the bank actually changed: at least two targets must have different
      hundreds digits, and the read-back must agree;
   4. restore the program that was selected before the probe started.
@@ -53,7 +54,7 @@ import time
 
 from k2000.definitions import ObjectType
 
-from probes.hw import connect
+from probes.hw import connect, parse_program_selection
 
 
 class CheckFailed(Exception):
@@ -85,28 +86,19 @@ def drain(bridge) -> int:
 def selection(bridge) -> tuple:
     """What the DEVICE says is selected: ``(idno, name)``.
 
-    SysEx 0x16 in plain ProgramMode answers the selected program. The device
-    seen on this bench renders it as ``'3 BriteGrand'`` (id, space, name); p41
-    saw ``'<id>*<name>'``, so both separators are accepted -- the guard is that
-    the id and the name must agree with what was asked for, whichever spelling
-    the OS uses.
+    SysEx 0x16 in plain ProgramMode answers the selected program. This bench
+    renders it ``'3 BriteGrand'`` (id, space, name); p41 recorded
+    ``'<id>*<name>'``, so the split lives in :func:`probes.hw.parse_program_selection`
+    and accepts either separator. The guard is that the id *and* the name must
+    agree with what was asked for, whichever spelling the OS uses.
     """
     drain(bridge)
     reply = bridge.client.get_current_parameter_value(bridge.timeout).strip()
-    if not reply:
-        raise CheckFailed(
-            "ParameterValue answered nothing. Is the panel in plain Program mode?"
-        )
-    if "*" in reply:
-        id_part, _, name = reply.partition("*")
-    else:
-        id_part, _, name = reply.partition(" ")
     try:
-        idno = int(id_part.strip())
+        return parse_program_selection(reply)
     except ValueError as exc:
         raise CheckFailed(
-            f"ParameterValue answered {reply!r}; its first field is not a program id, "
-            "so the panel is probably not showing a program selection"
+            f"{exc}. Is the panel in plain Program mode?"
         ) from exc
     return idno, name.strip()
 
