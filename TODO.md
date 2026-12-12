@@ -1409,3 +1409,20 @@ drifted from data — not in the core architecture.
 4. Truth-in-documentation: R-11, and R-12 after a hardware check.
 5. The rest, opportunistically — plus one targeted test file for the receive
    loop to lock in the step-2 fixes.
+
+## ROM program favourites
+
+**Status:** deferred / later. A local mark for the fixed ROM programs only.
+
+RAM does not survive a power cycle, so favourites belong to the ROM programs.
+Identify ROM slots with `Info.in_ram is False` rather than hardcoding 000–199,
+so additional ROM cards are covered, and offer the mark from local ui-state /
+config — never for a RAM object, which may be gone at the next power-on.
+
+## `DIRBANK 127` all-bank sweep
+
+**Status:** unverified on hardware.
+
+`DIRBANK 127` is documented as an all-bank listing, but the program browser
+loops banks 0–9 because only that path is proven. Verify it on hardware before
+using it to speed up the census.

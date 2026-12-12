@@ -182,6 +182,10 @@ real K2000R. Full account in [DISCLAIMER.md](DISCLAIMER.md).
   reading each position back to get the case right.
 - **One-shot SysEx rename tool** (`Ctrl+o`) for any object by type + id — no
   dialling letters; characters past the panel's 16-char field are flagged.
+- **Live program browser** (`Ctrl+b`) that lists the resident programs over
+  SysEx (reading names, IDs, sizes and RAM/ROM) and selects one by Bank Select +
+  Program Change — a read-only census, nothing persisted because RAM does not
+  survive a power cycle. See [the program browser](#program-browser-ctrlb).
 - **Event-driven refresh** (never polls), throttled output, and automatic
   pausing around heavy disk operations to protect the K2000's CPU.
 - **PNG screenshots** of the LCD (`F12`) and a **MIDI panic** (`Alt+x`).
@@ -664,7 +668,9 @@ k2kremote                  # reuses the saved port/rig
 ```
 
 Selection precedence: an explicit `--port` / `--rig auto` overrides the config
-file, which overrides the first-bidirectional-port fallback.
+file, which overrides the first-bidirectional-port fallback. `--scan` ignores
+the remembered connection, probes every port, and writes what answered back to
+the config.
 
 ### `k2kmon` — the SysEx inspector
 
@@ -740,7 +746,9 @@ prose manual (setup, terminals, controls, safety).
 |---|---|---|
 | `--rig {auto,standard}` | `standard` | How to find the K2000: `standard` uses one bidirectional MIDI port; `auto` probes every port for a K2000 that answers SysEx. |
 | `--port NAME` | — | Exact MIDI port name to use (implies `--rig standard`). List names with `python -m k2kremote.midi_bridge ports`. |
-| `--config FILE` | `config.toml` | TOML file remembering the port/rig selection (ignored if absent). |
+| `--scan` | off | Re-probe every MIDI port and remember what answered in `--config`: one port becomes the standard rig, two become the split rig. Refuses an explicit `--port` or `--rig`. |
+| `--channel N` | remembered, else `1` | MIDI channel for Program Change, 1–16. Remembered in `--config` as soon as it is given, independent of `--save-config`. |
+| `--config FILE` | `config.toml` | TOML file remembering the port/rig/channel selection (ignored if absent). |
 | `--save-config` | off | Write the effective port/rig selection to `--config`, so later runs need no flags. |
 | `-i, --sysex-interval MS` | `150` | Minimum delay between outgoing SysEx messages (like `amidi -i`), clamped to the RE'd 120 ms floor. Lower = snappier UI, but more risk of garbling the K2000's LCD; raise it to `500` for unattended runs. |
 
@@ -806,6 +814,7 @@ they mirror the K2000's own soft-key row for the current page.
 |---|---|
 | `F9` | Name-entry overlay — type a name, `Enter` sends it (feedback-driven), `Esc` cancels |
 | `Ctrl+o` | **Rename object** tool — type + id + new name → one SysEx message |
+| `Ctrl+b` | **Program browser** — list the live programs and select one by Bank Select + Program Change (see [below](#program-browser-ctrlb)) |
 | `F11` | **Master functions** tool — delete object / move-relocate / delete one type's bank / delete every type in a bank / delete EVERYTHING, each via one SysEx, bypassing the LCD menu. Destructive: two-step confirm + auto-pause. (Not `Ctrl+M` — terminals send that as Enter; `--alt-keys` offers `Ctrl+u`.) |
 | `F10` | Cycle render mode: **auto → braille → blocks → text → image** |
 | `F12` | Save the current screen as a PNG (`k2kremote-<timestamp>.png`) |
@@ -829,6 +838,39 @@ they mirror the K2000's own soft-key row for the current page.
 > `Ctrl+r`). **Best-effort caveat:** the auto-pause depends on reading the confirm
 > screen *before* you press Yes, so for guaranteed safety press **`p`** yourself
 > before any delete/save — that stops all MIDI regardless of what's on screen.
+
+### Program browser (`Ctrl+b`)
+
+A live, read-only list of the programs the K2000 holds right now. Columns are
+**Bank**, **ID**, **Name**, **PC**, **LSB**, **MSB** and **Loc** (RAM or ROM).
+The census reads only names, sizes and location (`DIRBANK` + `INFO`); no object
+data is read.
+
+| Key | Action |
+|---|---|
+| `Enter` | Select the highlighted program — the browser **stays open**, so the next one can be auditioned immediately |
+| `Esc` | Close; resume the mirror and refresh it (a manual `p` pause is kept) |
+| `/` | Filter by name, ID or PC |
+| `Esc` in the filter | Clear the filter and return to the table |
+| `r` | Re-list the programs |
+| `s` | Cycle sort: bank/ID → name → RAM/ROM |
+| `↑` `↓`, `PgUp` `PgDn` | Move through the list |
+
+Selection is Bank Select followed by Program Change, with the bank taken from
+the hundreds digit of the program id:
+
+| MIDI message | Value |
+|---|---|
+| Bank Select — CC0 (MSB) and CC32 (LSB) | `id // 100` |
+| Program Change (PC) | `id % 100` |
+
+Both CC0 and CC32 are sent before the PC, because a bare PC stays on the
+current bank. `--channel` picks the MIDI channel (1–16) and is remembered in
+`config.toml` as soon as it is given.
+
+The browser shows the machine's live contents and nothing else: no favourites,
+no capture, no library, and no program is written back. Nothing is persisted,
+because RAM does not survive a power cycle.
 
 ### If your terminal eats F-keys
 
@@ -869,7 +911,7 @@ alternate:
 | `k2kremote/text_entry.py` | Feedback-driven name entry — types a name into the open dialog, reading each position back to fix case. |
 | `k2kremote/name_cursor.py` | Software model of the name-edit cursor (the K2000 never exposes it over MIDI), drawn as the underline. |
 | `k2kremote/screenshot.py` | Saves a captured screen as a high-fidelity PNG (reuses psobot/k2000's `image`). |
-| `k2kremote/app.py` | The Textual TUI: the LCD mirror, live F1–F6 soft bar, mode/status lines, name entry, the rename tool, render-mode cycling. |
+| `k2kremote/app.py` | The Textual TUI: the LCD mirror, live F1–F6 soft bar, mode/status lines, name entry, the rename tool, the program browser, render-mode cycling. |
 | `k2kmaced/macfile.py` | Reads, edits and writes `.MAC` macro files (and the `PRAM` container they share with `.KRZ` banks). |
 | `k2kmaced/k2image.py` | Read-only reader for K2000 FAT16 disk images, raw or `lzop`-compressed — where the macros and the banks they load live. |
 | `k2kmaced/k2write.py` | The one write direction: overwrites a file that already exists inside an image, within the clusters it already owns, so the FAT is never touched. |
