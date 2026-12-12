@@ -96,41 +96,65 @@ def read_live(bridge, timeout: Optional[float] = None) -> MacroTable:
 
 @dataclass(frozen=True)
 class DiffRow:
-    """One position, as it appears live and in the file."""
+    """One position, as it appears live and in the file.
+
+    ``live``/``other`` are the rendered text for display. ``live_key``/
+    ``other_key`` are the comparison keys (display text plus the preserved
+    ``extra`` bytes) when the row was built by :func:`diff`; when no keys are
+    supplied the row falls back to comparing the rendered text, so existing
+    3-argument construction keeps working.
+    """
 
     index: int
     live: Optional[str]
     other: Optional[str]
+    live_key: Optional[tuple] = None
+    other_key: Optional[tuple] = None
 
     @property
     def same(self) -> bool:
+        if self.live_key is not None or self.other_key is not None:
+            return self.live_key == self.other_key
         return self.live == self.other
 
     def format(self, width: int = 34) -> str:
         mark = "  " if self.same else "!!"
         left = self.live if self.live is not None else "—"
         right = self.other if self.other is not None else "—"
-        return f"{mark} {self.index:>2}  {left:<{width}} {right}"
+        line = f"{mark} {self.index:>2}  {left:<{width}} {right}"
+        # Same rendered text but different meaning: the selected-object list
+        # lives in extra and is load-bearing, yet two different lists can
+        # render identically. Make that visible instead of printing "!!" next
+        # to two strings that look the same.
+        if (
+            not self.same
+            and self.live is not None
+            and self.other is not None
+            and self.live == self.other
+        ):
+            line += "  [object list differs]"
+        return line
 
 
 def diff(live: Sequence[MacroEntry], other: Sequence[MacroEntry]) -> List[DiffRow]:
     """Compare two macro tables position by position.
 
-    Compares the **rendered** entry — drive, path, bank, mode, and the `Obj`
-    marker — because that is what the instrument acts on and what a person can
-    check against the panel.
+    Compares the *meaning* of an entry — the rendered drive/path/bank/mode (and
+    the ``Obj`` marker) **plus** the preserved ``extra`` bytes — because that is
+    what the instrument acts on and what a person can check against the panel.
 
-    Rendered rather than byte-wise for a reason, and the reason is narrower than
-    "bytes are noisy". Entries can carry bytes past the modelled layout
-    (`MacroEntry.extra`), and most of those are unknown padding — but *not all of
-    them are cosmetic*: `extra` is also where a **selected-object list** lives,
-    which makes the entry load particular objects instead of the whole file.
-    `display()` marks that with `Obj`, so it shows up here as a difference, which
-    is correct: two entries naming the same file with and without an object list
-    do not load the same thing.
+    Not a raw byte compare, for a reason narrower than "bytes are noisy". Entries
+    carry bytes past the modelled layout (``MacroEntry.extra`` / the unknown
+    ``unknown4``/``unknown10``/``unknown12``/``trailer`` fields), and most of
+    those are unknown padding — but *not all of them are cosmetic*: ``extra`` is
+    also where a **selected-object list** lives, which makes the entry load
+    particular objects instead of the whole file. ``display()`` marks a list with
+    ``Obj``, but two different lists can render identically, so the comparison key
+    also carries ``bytes(entry.extra)``.
 
-    A byte compare would additionally flag unknown padding, which is noise. A
-    field compare that ignored `extra` would miss the object list, which is not.
+    A whole-entry byte compare would additionally flag unknown padding, which is
+    noise. A comparison that ignored ``extra`` would miss the object list, which
+    is not. So we compare meaning, not raw bytes and not display alone.
 
     Lengths may differ, so both sides are padded with None rather than zipped —
     zip() would silently drop the tail, which is precisely where an appended
@@ -138,9 +162,13 @@ def diff(live: Sequence[MacroEntry], other: Sequence[MacroEntry]) -> List[DiffRo
     """
     rows = []
     for i in range(max(len(live), len(other))):
-        a = live[i].display() if i < len(live) else None
-        b = other[i].display() if i < len(other) else None
-        rows.append(DiffRow(i, a, b))
+        a = live[i] if i < len(live) else None
+        b = other[i] if i < len(other) else None
+        a_text = a.display() if a is not None else None
+        b_text = b.display() if b is not None else None
+        a_key = (a_text, bytes(a.extra)) if a is not None else None
+        b_key = (b_text, bytes(b.extra)) if b is not None else None
+        rows.append(DiffRow(i, a_text, b_text, a_key, b_key))
     return rows
 
 

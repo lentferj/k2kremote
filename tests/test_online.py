@@ -346,3 +346,30 @@ def test_clearing_the_marker_shortens_nothing():
     before = len(table.serialize())
     table.entries[0].selected = True
     assert len(table.serialize()) == before
+
+
+def test_diff_flags_entries_that_differ_only_in_extra():
+    """Same rendered text, different selected-object list bytes -> not identical.
+
+    Two entries can render identically (e.g. short extra that display() does not
+    mark, or two different lists that both render as `Obj`) while meaning
+    different loads. diff() must catch that by comparing the extra bytes too,
+    and format() must not print "!!" next to two identical strings with no
+    explanation.
+    """
+    a = MacroEntry(
+        drive=SCSI0, bank=200, mode=OVERWRITE, path="\\", filename="A.KRZ", extra=b"\x00\x01"
+    )
+    b = MacroEntry(
+        drive=SCSI0, bank=200, mode=OVERWRITE, path="\\", filename="A.KRZ", extra=b"\x00\x02"
+    )
+    assert a.display() == b.display()  # the repro: rendered text is identical
+
+    rows = online.diff([a], [b])
+    assert len(rows) == 1
+    assert not rows[0].same
+    assert "differ" in online.summarise(rows)
+
+    rendered = rows[0].format()
+    assert rendered.startswith("!!")
+    assert "[object list differs]" in rendered
