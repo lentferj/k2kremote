@@ -1,0 +1,388 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: Copyright (C) 2026  k2kremote contributors
+#
+# This file is part of k2kremote.  Original work.  GPL-2.0-or-later.
+
+import pytest
+
+textual = pytest.importorskip("textual", reason="textual not installed")
+
+from textual.app import App, ComposeResult
+from textual.widgets import Static
+
+from k2000.definitions import ObjectType
+from k2000.messages import Info
+
+from k2kremote.app import ProgramBrowserScreen, WorkerDelivery
+
+
+# --- fake host / bridge -----------------------------------------------------
+
+
+class FakeBridge:
+    def __init__(self, banks=None, incomplete=None, exc=None):
+        self.banks = banks or {}
+        self.incomplete = set(incomplete or ())
+        self.exc = exc or {}
+        self.list_calls = []
+        self.select_calls = []
+
+    def list_bank(self, obj_type, bank, *, ram_only=True, quiet_for=2.0):
+        self.list_calls.append((obj_type, bank, ram_only, quiet_for))
+        if bank in self.exc:
+            raise self.exc[bank]
+        found = list(self.banks.get(bank, []))
+        complete = bank not in self.incomplete
+        return found, complete
+
+    def select_program(self, idno, channel):
+        self.select_calls.append((idno, channel))
+
+
+class Harness(WorkerDelivery, App):
+    def __init__(self, bridge=None, worker_present=True, channel=0):
+        super().__init__()
+        self._worker = object() if worker_present else None
+        self.bridge = bridge if bridge is not None else FakeBridge()
+        self.channel = channel
+        self.resumed = 0
+        self.paused_for = []
+
+    def compose(self) -> ComposeResult:
+        yield Static("", id="titlebar")
+
+    def master_apply(self, summary, thunk, on_result):
+        self.paused_for.append(summary)
+        try:
+            result = thunk(self.bridge)
+            error = None
+        except Exception as e:  # noqa: BLE001
+            result = None
+            error = e
+        self.call_later(on_result, result, error)
+
+    def resume_mirror(self):
+        self.resumed += 1
+
+
+async def _open(app, channel=None):
+    if channel is None:
+        channel = app.channel
+    screen = ProgramBrowserScreen(app, channel)
+    app.push_screen(screen)
+    return screen
+
+
+async def _wait_census(pilot, screen, tries=300):
+    for _ in range(tries):
+        await pilot.pause(0.02)
+        if screen._is_closed:
+            return False
+        if "listed" in str(screen._status.content):
+            return True
+    return False
+
+
+def _cell(screen, row, col):
+    return str(screen._table.get_cell_at((row, col)))
+
+
+# --- 1. rows ----------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_rows_display_cells():
+    rom = Info(ObjectType.Program, 100, 512, False, "ROMPROG        ")
+    ram = Info(ObjectType.Program, 300, 512, True, "RAMPROG        ")
+    banks = {1: [rom], 3: [ram]}
+    bridge = FakeBridge(banks=banks)
+    app = Harness(bridge=bridge, channel=2)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        assert screen._table.row_count == 2
+        # default sort bank/ID -> 100 then 300
+        assert _cell(screen, 0, 0) == "1"  # Bank
+        assert _cell(screen, 0, 1) == "100"  # ID
+        assert _cell(screen, 0, 2) == "ROMPROG"  # Name stripped
+        assert _cell(screen, 0, 3) == "0"  # PC
+        assert _cell(screen, 0, 4) == "1"  # LSB
+        assert _cell(screen, 0, 5) == "1"  # MSB
+        assert _cell(screen, 0, 6) == "ROM"  # Loc
+
+        assert _cell(screen, 1, 0) == "3"
+        assert _cell(screen, 1, 1) == "300"
+        assert _cell(screen, 1, 2) == "RAMPROG"
+        assert _cell(screen, 1, 3) == "0"
+        assert _cell(screen, 1, 4) == "3"
+        assert _cell(screen, 1, 5) == "3"
+        assert _cell(screen, 1, 6) == "RAM"
+
+
+# --- 2. list_bank args ------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_list_bank_called_with_ram_only_false_banks_0_9():
+    bridge = FakeBridge()
+    app = Harness(bridge=bridge)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+    assert len(bridge.list_calls) == 10
+    for i, call in enumerate(bridge.list_calls):
+        obj_type, bank, ram_only, quiet_for = call
+        assert obj_type is ObjectType.Program
+        assert bank == i
+        assert ram_only is False
+        assert quiet_for == 2.0
+
+
+# --- 3. progress / notes ----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_progress_and_notes(monkeypatch):
+    banks = {
+        1: [Info(ObjectType.Program, 100, 512, False, "ROMPROG        ")],
+        2: [Info(ObjectType.Program, 200, 512, True, "RAMPROG        ")],
+    }
+    bridge = FakeBridge(banks=banks, incomplete={2}, exc={5: ValueError("boom")})
+    app = Harness(bridge=bridge)
+    updates = []
+    original = ProgramBrowserScreen._set_status
+
+    def recording(self, text):
+        updates.append(text)
+        original(self, text)
+
+    monkeypatch.setattr(ProgramBrowserScreen, "_set_status", recording)
+
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+
+    status = str(screen._status.content)
+    assert "bank 2 listing possibly incomplete" in status
+    assert "bank 5 listing failed: ValueError: boom" in status
+    # rows from the incomplete bank are kept, not discarded
+    assert 200 in [p.idno for p in screen._programs_by_id.values()]
+    # per-bank progress is shown while the sweep runs, not only at the end
+    assert any(u.startswith("listing programs: bank") for u in updates)
+    assert any("listed" in u for u in updates)
+
+
+# --- 4. filter --------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_filter_matching():
+    programs = [
+        Info(ObjectType.Program, 7, 100, True, "Gamma          "),
+        Info(ObjectType.Program, 100, 512, False, "Alpha          "),
+        Info(ObjectType.Program, 207, 256, True, "Beta           "),
+    ]
+    banks = {0: [programs[0]], 1: [programs[1]], 2: [programs[2]]}
+    bridge = FakeBridge(banks=banks)
+    app = Harness(bridge=bridge)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        assert len(screen._visible) == 3
+
+        # full name
+        screen._filter_input.value = "alpha"
+        await pilot.pause()
+        assert len(screen._visible) == 1
+        assert screen._visible[0].idno == 100
+
+        # ID digits
+        screen._filter_input.value = "207"
+        await pilot.pause()
+        assert len(screen._visible) == 1
+        assert screen._visible[0].idno == 207
+
+        # PC digits (zero-padded form "07") -> programs with pc 7
+        screen._filter_input.value = "07"
+        await pilot.pause()
+        assert len(screen._visible) == 2
+        assert {p.idno for p in screen._visible} == {7, 207}
+
+        # zero-padded ID form "007"
+        screen._filter_input.value = "007"
+        await pilot.pause()
+        assert len(screen._visible) == 1
+        assert screen._visible[0].idno == 7
+
+        # non-matching
+        screen._filter_input.value = "zzz"
+        await pilot.pause()
+        assert len(screen._visible) == 0
+
+        # clearing restores
+        screen._filter_input.value = ""
+        await pilot.pause()
+        assert len(screen._visible) == 3
+
+
+# --- 5. sort ----------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sort_cycle():
+    programs = [
+        Info(ObjectType.Program, 100, 512, False, "Zeta           "),
+        Info(ObjectType.Program, 200, 512, True, "Alpha          "),
+        Info(ObjectType.Program, 300, 512, False, "Beta           "),
+    ]
+    banks = {1: [programs[0]], 2: [programs[1]], 3: [programs[2]]}
+    bridge = FakeBridge(banks=banks)
+    app = Harness(bridge=bridge)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        # bank/ID order
+        assert [p.idno for p in screen._visible] == [100, 200, 300]
+
+        # name
+        screen.action_cycle_sort()
+        await pilot.pause()
+        assert [p.idno for p in screen._visible] == [200, 300, 100]
+
+        # RAM/ROM: RAM (200) first, then ROM by id (100, 300)
+        screen.action_cycle_sort()
+        await pilot.pause()
+        assert [p.idno for p in screen._visible] == [200, 100, 300]
+
+
+# --- 6. selection -----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_selection_enter():
+    rom = Info(ObjectType.Program, 100, 512, False, "ROMPROG        ")
+    banks = {1: [rom]}
+    bridge = FakeBridge(banks=banks)
+    app = Harness(bridge=bridge, channel=2)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        # ensure cursor on first row
+        screen._table.move_cursor(row=0, animate=False)
+        await pilot.pause()
+
+        screen.action_select()
+        await pilot.pause()
+        await pilot.pause()
+
+        assert bridge.select_calls == [(100, 2)]
+        assert app.screen is screen  # stays open
+        status = str(screen._status.content)
+        assert status == "selected 100 — bank 01, PC 00, LSB/MSB 01, channel 3"
+
+
+# --- 7. enter with filter focus --------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_enter_with_filter_focus_does_not_select():
+    rom = Info(ObjectType.Program, 100, 512, False, "ROMPROG        ")
+    banks = {1: [rom]}
+    bridge = FakeBridge(banks=banks)
+    app = Harness(bridge=bridge)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        screen._filter_input.focus()
+        await pilot.pause()
+        before = list(bridge.select_calls)
+        screen.action_select()
+        await pilot.pause()
+        assert bridge.select_calls == before
+        assert app.focused is screen._table
+
+
+# --- 8. esc closes ----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_esc_closes_and_discards_queued():
+    class GatedHarness(Harness):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.pending = []
+
+        def master_apply(self, summary, thunk, on_result):
+            self.paused_for.append(summary)
+            try:
+                result = thunk(self.bridge)
+                error = None
+            except Exception as e:  # noqa: BLE001
+                result = None
+                error = e
+            self.pending.append((result, error, on_result))
+
+    banks = {1: [Info(ObjectType.Program, 100, 512, False, "ROMPROG        ")]}
+    bridge = FakeBridge(banks=banks)
+    app = GatedHarness(bridge=bridge)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        await pilot.pause()
+        assert len(bridge.list_calls) == 1
+        # close while the first (and only) result is still queued
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.resumed == 1
+        assert app.screen is not screen
+        # deliver the queued result after close: must be discarded, no crash,
+        # and no further list_bank calls
+        for result, error, on_result in list(app.pending):
+            on_result(result, error)
+        await pilot.pause()
+        assert len(bridge.list_calls) == 1
+
+
+# --- 9. no-worker -----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_no_worker_host():
+    app = Harness(worker_present=False)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        await pilot.pause()
+        await pilot.pause()
+        assert screen._is_closed
+        assert app.resumed == 0
+        assert "program browser needs a connected K2000" in str(screen._status.content)
+
+
+# --- 10. stale census -------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r_reruns_census():
+    bridge = FakeBridge()
+    app = Harness(bridge=bridge)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        before = len(bridge.list_calls)
+        await pilot.press("r")
+        assert await _wait_census(pilot, screen)
+        assert len(bridge.list_calls) == before + 10
+
+
+@pytest.mark.asyncio
+async def test_stale_generation_guard():
+    bridge = FakeBridge()
+    app = Harness(bridge=bridge)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        old_gen = screen._generation - 1
+        before = len(bridge.list_calls)
+        # a callback queued under an old generation must not drive the wire
+        screen._census_bank(0, old_gen)
+        await pilot.pause()
+        assert len(bridge.list_calls) == before

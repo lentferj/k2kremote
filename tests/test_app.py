@@ -1962,3 +1962,116 @@ def test_sysex_interval_below_the_floor_is_clamped_not_obeyed(monkeypatch):
 
     assert seen["gap"] == 0.01  # the CLI passes it through
     assert bridge.client.midi_out._gap == SYSEX_FLOOR  # and the floor holds
+
+
+# --- program browser action / pause semantics -------------------------------
+
+
+@pytest.mark.asyncio
+async def test_action_program_browser_no_worker():
+    from k2kremote.app import K2KRemoteApp
+    from k2kremote.program_browser import ProgramBrowserScreen
+
+    app = K2KRemoteApp(demo=True)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.action_program_browser()
+        await pilot.pause()
+        assert "program browser needs a connected device" in app.last_status
+        assert not isinstance(app.screen, ProgramBrowserScreen)
+
+
+@pytest.mark.asyncio
+async def test_action_program_browser_with_worker_pushes_screen():
+    from k2kremote.app import K2KRemoteApp
+    from k2kremote.program_browser import ProgramBrowserScreen
+
+    class _NoOpWorker:
+        def device_op(self, fn, on_result):
+            pass
+
+        def set_paused(self, p):
+            pass
+
+        def set_prioritize_graphics(self, on):
+            pass
+
+        def force_refresh(self):
+            pass
+
+        def stop(self):
+            pass
+
+        @property
+        def paused(self):
+            return False
+
+        @property
+        def danger(self):
+            return False
+
+    app = K2KRemoteApp(demo=True, channel=3)
+    app._worker = _NoOpWorker()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.action_program_browser()
+        await pilot.pause()
+        assert isinstance(app.screen, ProgramBrowserScreen)
+        assert app.screen._channel == 3
+
+
+@pytest.mark.asyncio
+async def test_program_browser_pause_semantics():
+    from k2kremote.app import K2KRemoteApp
+
+    class StubWorker:
+        def __init__(self):
+            self.paused = False
+            self.forced = 0
+
+        def set_paused(self, p):
+            self.paused = p
+
+        def device_op(self, fn, on_result):
+            pass
+
+        def set_prioritize_graphics(self, on):
+            pass
+
+        def force_refresh(self):
+            self.forced += 1
+
+        def stop(self):
+            pass
+
+        @property
+        def danger(self):
+            return False
+
+    # closing resumes when no manual pause is held
+    app = K2KRemoteApp(demo=True, channel=0)
+    worker = StubWorker()
+    app._worker = worker
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.action_program_browser()
+        await pilot.pause()
+        assert worker.paused is True
+        await pilot.press("escape")
+        await pilot.pause()
+        assert worker.paused is False
+        assert worker.forced >= 1
+
+    # a pre-existing manual pause survives closing
+    app2 = K2KRemoteApp(demo=True, channel=0)
+    worker2 = StubWorker()
+    app2._worker = worker2
+    app2._user_held_pause = True
+    async with app2.run_test() as pilot:
+        await pilot.pause()
+        app2.action_program_browser()
+        await pilot.pause()
+        assert worker2.paused is True
+        await pilot.press("escape")
+        await pilot.pause()
+        assert worker2.paused is True
