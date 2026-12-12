@@ -42,6 +42,13 @@ Two traps shape the census:
   partial rows visible while the sweep runs, and keeps rows already gathered
   if a later bank fails or is left incomplete.
 
+The device paths were verified on the K2000R on 2026-12-12
+(``probes/p46_browser_select.py``, RESOLUTION_NOTES §94): 641 programs across
+eight banks censused with this call, and four banks selected by
+:meth:`~k2kremote.midi_bridge.MidiBridge.select_program` and read back with
+SysEx 0x16. The screen itself — filtering, sorting, the pause refusals — remains
+synthetic-only, as does the ``DIRBANK 127`` sweep this does not use.
+
 Every device call goes through the host app's ``master_apply`` — the same
 op-borrow ``MacroScreen`` uses — so the mirror heartbeat is paused while
 SysEx replies are in flight and no traffic races the census or a selection.

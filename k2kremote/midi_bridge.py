@@ -915,7 +915,10 @@ class MidiBridge:
 
         The evidence is the "Bank select: the K2000 obeys BOTH CC0 and CC32"
         paragraph in ``docs/RESOLUTION_NOTES.md`` §77 (where the device settled
-        two contradictory notes in one round).
+        two contradictory notes in one round), and the sequence itself was
+        verified on the K2000R on 2026-12-12 with ``probes/p46_browser_select.py``:
+        four banks selected and read back, ROM and RAM alike, and a bare PC kept
+        the current bank. See RESOLUTION_NOTES §94.
         """
         if not 0 <= idno <= 999:
             raise ValueError(f"idno must be 0-999, got {idno!r}")

@@ -10534,3 +10534,64 @@ acoustic measurement… do not derive a conversion from it"* — so the shipped
 confidence already matches the evidence. A declined measurement is only safe if
 the code was never claiming the measurement had happened, and here it was not.
 Parked at the same status as the `§KRZRESKEYTRK` idea.
+
+## 94. Program browser: census and selection verified on hardware (2026-12-12)
+
+The browser's two device paths were synthetic only when it was written.
+`list_bank` had never been run with `ram_only=False` on a populated instrument,
+and `select_program`'s CC0 + CC32 + PC sequence rested entirely on §77's note —
+the probes that select programs (`p36`, `p41`) do it by pressing panel digits,
+so nothing had sent the CCs themselves. `probes/p46_browser_select.py` closes
+that, with the device as the arbiter: it censuses every bank, selects one
+resident program per bank, reads each result back with SysEx 0x16, requires two
+different banks, and restores the original program.
+
+Run on the K2000R, channel 9, through the bench rig (`auto:mididings_k2000r:in_1
+-> ESI M4U eX MIDI 7`):
+
+```
+selected before: 3 'BriteGrand'
+
+census (DIRBANK per bank, ram_only=False):
+  bank 0:  99   bank 1: 100   bank 2:  84   bank 3:  75
+  bank 4:  42   bank 5: 100   bank 6: 100   bank 7:  41
+  bank 8:   0   bank 9:   0
+  641 programs across 8 banks
+
+selection, read back with 0x16:
+  ok     1  bank 00 PC 01  1 'Acoustic Piano'
+  ok   100  bank 01 PC 00  100 'Cheeze'
+  ok   200  bank 02 PC 00  200 'Fuzzer'
+  ok   300  bank 03 PC 00  300 'Deep +'
+  ok   bare PC 00 stayed in bank 3 (300 'Deep +')
+restore 3 'BriteGrand': ok
+```
+
+So, on this unit: both bank selects plus the PC select correctly across four
+banks; ROM (1, 100) and RAM (200, 300) programs alike; and **a bare Program
+Change keeps the current bank** — §77's other half, which is the reason both CCs
+are sent rather than the PC alone. `100 'Cheeze'` is the same program §77's note
+happened to land on.
+
+**Two things the run taught, both worth keeping.**
+
+**`autodetect` leaves one copy of its probe reply queued.** Measured: one stale
+message after `connect()`. `MidiBridge._ask` drains before every solicited read
+precisely because the vendored matcher is class-based, but the client's
+convenience accessors (`get_current_parameter_value`) do not — so the probe's
+first `0x16` was answered with a stale 321-byte screen reply and reported the
+whole screen as "the selection". The app is not exposed to this (every app path
+goes through `_ask`); probes that call the client directly must drain first, as
+`p41` did and `p46` now does in `drain()`.
+
+**0x16's spelling of the selection is not fixed.** `p41` recorded
+`'<id>*<name>'` (`200*Med. RainStick 1`); on this bench it answered
+`'3 BriteGrand'` — id, space, name, no `*`. Both carry the two fields the check
+needs, so `p46` accepts either separator and requires *both* id and name to
+agree. Whatever the `*` marks, treating its absence as "not a ProgramMode
+selection" would be a false failure; treating a different id as success would
+be the real trap.
+
+**Still synthetic-only:** the browser UI itself (`Ctrl+b`, filter, sort, cursor,
+pause refusals) and the `DIRBANK 127` all-bank sweep, which the browser
+deliberately does not use (see TODO.md).
