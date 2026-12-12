@@ -3332,6 +3332,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(LONG_HELP.strip())
         return 0
 
+    # Effective 0-based channel for the program browser. resolve_config is
+    # read-only, so a second call inside ``_build_bridge`` is safe and keeps
+    # ``_build_bridge(args)`` a one-argument call.
+    config = resolve_config(args)
+    channel = config.channel
+    # Remembered *before* the bridge is built: --demo never builds one, and a
+    # run whose connection then fails (no port, a failed --scan) must still
+    # keep the channel that was typed, or the next session silently reverts.
+    _remember_channel_if_given(args, config)
     bridge = None if args.demo else _build_bridge(args)
     # Ctrl-C already unwinds and closes the bridge. SIGTERM does not: its
     # default action ends the process where it stands, leaving the MIDI port
@@ -3341,14 +3350,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         install_clean_exit(bridge.close)
     settle = args.settle / 1000.0 if args.settle is not None else None
     heartbeat = args.heartbeat / 1000.0 if args.heartbeat is not None else None
-    # Effective 0-based channel for the program browser. resolve_config is
-    # read-only, so a second call here (``_build_bridge`` resolves internally)
-    # is safe and keeps ``_build_bridge(args)`` a one-argument call.
-    config = resolve_config(args)
-    channel = config.channel
-    # Remembered here, not in _build_bridge: --demo never builds a bridge, and
-    # a channel given on a demo run must still be the next run's channel.
-    _remember_channel_if_given(args, config)
     app = K2KRemoteApp(
         bridge=bridge,
         demo=args.demo,

@@ -287,6 +287,30 @@ def test_demo_still_remembers_an_explicit_channel(tmp_path: Any, monkeypatch: An
     assert built[0]["channel"] == 4, "the app must still see the 0-based channel"
 
 
+def test_a_channel_survives_a_connection_that_cannot_be_opened(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """The channel must be saved before the bridge, not after it.
+
+    ``_build_bridge`` exits when there is no port or a --scan finds nothing.
+    Persisting afterwards lost a channel that was typed on that run, so the
+    next session silently reverted to the old one.
+    """
+    from k2kremote import app as appmod
+    from vinsynlib.config import Settings
+
+    path = tmp_path / "config.toml"
+
+    def _no_connection(args: Any) -> None:
+        raise SystemExit("no MIDI port found")
+
+    monkeypatch.setattr(appmod, "_build_bridge", _no_connection)
+    with pytest.raises(SystemExit):
+        appmod.main(["--channel", "3", "--config", str(path)])
+
+    assert Settings("k2kremote").load_channel(str(path)) == 2
+
+
 def test_scan_refuses_demo(capsys: Any) -> None:
     """--demo opens no ports, so a probe cannot run: do not pretend it did."""
     from k2kremote import app as appmod
