@@ -588,9 +588,9 @@ async def _rename_and_confirm(app, pilot, asked, confirmed):
     screen.query_one("#renamenew", Input).value = asked
     screen._apply()
     await pilot.pause()
-    # The INFO reply arrives on the worker thread and the app marshals it back,
-    # so it has to be delivered from a real one — call_from_thread refuses to
-    # run on the app's own thread, and that marshalling is part of the contract.
+    # The INFO reply arrives on the worker thread and the app posts it back to
+    # the UI (non-blocking; see `_deliver_from_worker`), so deliver it from a
+    # real background thread here — that is the thread the contract is for.
     import asyncio
 
     await asyncio.to_thread(captured[0], confirmed, None)
@@ -649,6 +649,103 @@ async def test_rename_tool_looks_up_on_tab_out_of_id():
         await pilot.press("tab")  # move off the id field without Enter
         await pilot.pause()
         assert app._worker.looked_up == [(ObjectType.Program, 305)]
+
+
+@pytest.mark.asyncio
+async def test_worker_delivery_posts_without_blocking_and_runs_on_ui_thread():
+    """The worker->UI path must post, never wait for the UI thread.
+
+    Regression for the shutdown deadlock: `call_from_thread` blocks the
+    worker on `future.result()` while the UI thread sits in
+    `RefreshWorker.stop()`'s join -- the only thread that could run the
+    callback is the one waiting for the worker. The first callback below
+    *gates* on an event the posting thread sets only after the delivery
+    calls have returned: with a blocking marshal the gated callback would
+    time out (or deadlock) because the poster is stuck inside the delivery.
+    """
+    import asyncio
+    import threading
+
+    from k2kremote.app import K2KRemoteApp
+
+    app = K2KRemoteApp(demo=True, text_mode=True)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        ui_ident = threading.get_ident()
+        release = threading.Event()
+        returned = threading.Event()
+        order, idents, gate = [], [], {}
+
+        def gated(value):
+            order.append(value)
+            idents.append(threading.get_ident())
+            gate["wait_succeeded"] = release.wait(timeout=2.0)
+            gate["returned_before_callback_finished"] = returned.is_set()
+
+        def record(value):
+            order.append(value)
+            idents.append(threading.get_ident())
+
+        caller = {}
+
+        def call_from_worker():
+            caller["ident"] = threading.get_ident()
+            try:
+                app._deliver_from_worker(gated, "first")
+                app._deliver_from_worker(record, "second")
+                app._deliver_from_worker(record, "third")
+            except Exception as exc:  # surfaced by the asserts below
+                caller["error"] = exc
+            finally:
+                returned.set()
+                release.set()
+
+        thread = threading.Thread(target=call_from_worker)
+        thread.start()
+        await asyncio.to_thread(thread.join, 2.0)
+        await pilot.pause()
+        assert not thread.is_alive()
+        assert "error" not in caller
+        assert caller["ident"] != ui_ident  # deliveries came from off the UI thread
+        assert order == ["first", "second", "third"]  # FIFO, as posted
+        assert idents == [ui_ident, ui_ident, ui_ident]  # all ran on the UI thread
+        # The gated callback could only finish once the poster was released,
+        # and the poster was released only after its deliveries returned.
+        assert gate == {"wait_succeeded": True, "returned_before_callback_finished": True}
+
+
+@pytest.mark.asyncio
+async def test_worker_delivery_posted_during_shutdown_does_not_raise():
+    """A result raced with shutdown must lose the delivery, not an exception.
+
+    The worker thread posting into a closing app gets ``False`` back; the
+    callback never runs, and nothing propagates into the worker (which the
+    UI thread is at that moment joining).
+    """
+    import threading
+
+    from k2kremote.app import K2KRemoteApp
+
+    app = K2KRemoteApp(demo=True, text_mode=True)
+    seen = []
+    async with app.run_test() as pilot:
+        await pilot.pause()
+    # The context has exited: the pump is closing/closed.
+    outcome = {}
+
+    def call_from_worker():
+        try:
+            outcome["posted"] = app._deliver_from_worker(seen.append, "late")
+        except Exception as exc:  # surfaced by the asserts below
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=call_from_worker)
+    thread.start()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    assert "error" not in outcome
+    assert outcome["posted"] is False
+    assert seen == []
 
 
 def test_resolve_config_precedence(tmp_path):

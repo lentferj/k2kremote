@@ -41,7 +41,8 @@ typing pauses.
 Internal scheduling waits on a :class:`threading.Condition` (we time our own
 state — we never poll the *device*). Blocking MIDI I/O lives here, off the UI
 thread; results are handed back via the ``on_frame`` / ``on_error`` callbacks,
-which a Textual app should marshal with ``call_from_thread``.
+which the app must deliver without ever blocking this thread waiting for the
+UI thread (see :meth:`stop` -- a blocking marshal deadlocks shutdown).
 
 ALLTEXT is the cheap change detector
 ------------------------------------
@@ -379,7 +380,8 @@ class RefreshWorker(threading.Thread):
         """Read an object's current name (DIR) for the rename tool's preview.
 
         ``on_result(name, error)`` is invoked on the worker thread with exactly
-        one of the two set; the callback must marshal back to the UI thread.
+        one of the two set; the callback must hand back to the UI thread without
+        blocking this one (a post, never a blocking marshal -- see :meth:`stop`).
         """
         with self._cond:
             self._commands.append(("lookup", (obj_type, idno, on_result)))
@@ -404,7 +406,8 @@ class RefreshWorker(threading.Thread):
         rewrite the object database directly. The app pauses the worker first so no
         heartbeat or settle follows the op; the command itself runs even while
         paused (like ``force_refresh``). ``on_result(result, error)`` is invoked on
-        the worker thread with exactly one set; it must marshal back to the UI."""
+        the worker thread with exactly one set; it must hand back to the UI
+        without blocking this thread (see :meth:`stop`)."""
         with self._cond:
             self._commands.append(("device_op", (fn, on_result)))
             self._cond.notify()
@@ -509,23 +512,42 @@ class RefreshWorker(threading.Thread):
         """
         return self._danger
 
-    def stop(self, timeout: float = 3.0) -> None:
+    def stop(self, timeout: Optional[float] = None) -> None:
         """Ask the worker to finish **and wait for it**.
 
         Returning while an op is still in flight is not a tidy shutdown: the
         caller's own ``finally: bridge.close()`` then deletes the rtmidi ports
         underneath a thread that is mid-read -- a use-after-free inside a C
-        extension, not a Python exception -- and the callbacks that op still
-        has to make marshal onto an event loop that has already stopped.
-        `_stopping` closes the second half: nothing is handed to the UI once
-        shutdown has begun, so the join cannot deadlock against a
-        `call_from_thread` waiting on the loop we are blocking.
+        extension, not a Python exception.
+
+        Delivery back to the UI is the other half, and it must never block:
+        this thread is joined by the UI thread below, so a callback that
+        waits for the UI thread to run it (``call_from_thread`` blocks on
+        its future with no timeout) deadlocks in the race where the worker
+        passed its `_stopping` check an instant before shutdown began --
+        the only thread that could run the callback is blocked in this
+        very join. The app therefore only *posts* frames/results (a
+        non-blocking queue put): a delivery raced with shutdown returns at
+        once, the worker exits, and the join completes. The `_stopping`
+        checks remain, but only to avoid needless work after shutdown;
+        safety no longer relies on them.
+
+        ``timeout`` is kept for backwards compatibility as the slice each
+        ``join`` waits before re-checking; it is **not** a deadline after
+        which a live thread may be abandoned. This method does not return
+        while the worker is alive (a call from the worker thread itself is a
+        no-op). Shutdown therefore waits for the in-flight operation to
+        finish, because abandoning it closes the ports under a running read;
+        the bridge's own timeouts bound that wait (each solicited exchange
+        times out after 2.5 s), so it is seconds, not unbounded.
         """
         with self._cond:
             self._running = False
             self._stopping = True
             self._cond.notify()
-        if self.is_alive() and threading.current_thread() is not self:
+        if threading.current_thread() is self:
+            return
+        while self.is_alive():
             self.join(timeout)
 
     # -- thread body ---------------------------------------------------------
@@ -669,48 +691,16 @@ class RefreshWorker(threading.Thread):
             self._do_refresh(_FULL)
             return
         if kind == "lookup":
-            obj_type, idno, on_result = payload
-            try:
-                on_result(self._bridge.object_name(obj_type, idno), None)
-            except Exception as exc:  # deliver to the tool, not the global error sink
-                on_result(None, f"{type(exc).__name__}: {exc}")
+            self._run_lookup(payload)
             return
         if kind == "device_op":
             # A one-shot destructive Master op (delete/move/delete-bank). Runs even
             # while paused; schedules no follow-up refresh — the app keeps the mirror
             # paused until the user resumes, so no read can land during any rewrite.
-            fn, on_result = payload
-            try:
-                on_result(fn(self._bridge), None)
-            except Exception as exc:
-                # The EXCEPTION, not a string of it. Some failures carry
-                # information the caller can act on -- "that file already
-                # exists" is the overwrite question, not a dead end -- and
-                # stringifying here threw that away. Consumers that only want
-                # text still get it: f"{exc}" reads the same.
-                on_result(None, exc)
+            self._run_device_op(payload)
             return
         if kind == "rename":
-            from k2000.definitions import ObjectType
-
-            obj_type, idno, name, on_result = payload
-            try:
-                confirmed = self._bridge.rename(obj_type, idno, name)
-                if obj_type is ObjectType.Program:
-                    self._bridge.reselect_program(idno)  # force the panel to repaint
-                on_result(confirmed, None)
-            except Exception as exc:
-                on_result(None, f"{type(exc).__name__}: {exc}")
-                return
-            # Refresh the mirror AFTER a settle, not immediately: if the mirror is
-            # sitting on the renamed object, the device needs a moment to switch
-            # program and repaint, so an instant read would catch the old screen.
-            # The delayed read (same path as a post-press settle) picks up the new
-            # name. Even when the device shows a different object, this is a cheap,
-            # safe extra refresh.
-            with self._cond:
-                if not self._paused:
-                    self._settle_due = monotonic() + self._settle
+            self._run_rename(payload)
             return
         try:
             if kind == "press":
@@ -738,6 +728,64 @@ class RefreshWorker(threading.Thread):
         # (Not while paused — stay silent.)
         with self._cond:
             self._settle_retried = False  # this batch gets a fresh re-look budget
+            if not self._paused:
+                self._settle_due = monotonic() + self._settle
+
+    # The three result-delivering commands below share one shutdown rule: the
+    # bridge call is made first, and only then is `_stopping` checked, because
+    # stop() may have begun while that (possibly slow) call was in flight, in
+    # which case every success and error path stays silent then. That check
+    # only saves needless work -- safety does not depend on it, because the
+    # app's delivery is a non-blocking post (see stop()): a result raced with
+    # shutdown is posted and returns at once, so it cannot deadlock the join.
+    def _run_lookup(self, payload) -> None:
+        obj_type, idno, on_result = payload
+        try:
+            result = self._bridge.object_name(obj_type, idno)
+        except Exception as exc:  # deliver to the tool, not the global error sink
+            if not self._stopping:
+                on_result(None, f"{type(exc).__name__}: {exc}")
+        else:
+            if not self._stopping:
+                on_result(result, None)
+
+    def _run_device_op(self, payload) -> None:
+        fn, on_result = payload
+        try:
+            result = fn(self._bridge)
+        except Exception as exc:
+            # The EXCEPTION, not a string of it. Some failures carry
+            # information the caller can act on -- "that file already
+            # exists" is the overwrite question, not a dead end -- and
+            # stringifying here threw that away. Consumers that only want
+            # text still get it: f"{exc}" reads the same.
+            if not self._stopping:
+                on_result(None, exc)
+        else:
+            if not self._stopping:
+                on_result(result, None)
+
+    def _run_rename(self, payload) -> None:
+        from k2000.definitions import ObjectType
+
+        obj_type, idno, name, on_result = payload
+        try:
+            confirmed = self._bridge.rename(obj_type, idno, name)
+            if obj_type is ObjectType.Program:
+                self._bridge.reselect_program(idno)  # force the panel to repaint
+        except Exception as exc:
+            if not self._stopping:
+                on_result(None, f"{type(exc).__name__}: {exc}")
+            return
+        if not self._stopping:
+            on_result(confirmed, None)
+        # Refresh the mirror AFTER a settle, not immediately: if the mirror is
+        # sitting on the renamed object, the device needs a moment to switch
+        # program and repaint, so an instant read would catch the old screen.
+        # The delayed read (same path as a post-press settle) picks up the new
+        # name. Even when the device shows a different object, this is a cheap,
+        # safe extra refresh.
+        with self._cond:
             if not self._paused:
                 self._settle_due = monotonic() + self._settle
 

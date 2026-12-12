@@ -1193,6 +1193,119 @@ def test_stop_waits_for_the_read_in_flight_and_then_says_nothing():
     assert frames == [], "a frame was delivered after shutdown began"
 
 
+def test_stop_does_not_abandon_a_blocked_device_op_and_fires_no_callback():
+    """Regression: stop(timeout=...) used to return after a single join slice.
+
+    `app.main()` then closes the bridge (deleting the rtmidi ports) while the
+    abandoned op is still inside a read -- a use-after-free in a C extension --
+    and the op's result callback still fired after shutdown. stop() must wait
+    for the in-flight op to finish, and that op must then say nothing.
+    """
+    bridge = FakeBridge()
+    entered = threading.Event()
+    release = threading.Event()
+    results = []
+    stop_returned = threading.Event()
+    stop_thread = None
+    worker = _worker(bridge, [], heartbeat=100.0, mirror_panel=False)
+    worker.start()
+    try:
+        _drain_startup(bridge)
+
+        def blocking_op(_bridge):
+            entered.set()
+            release.wait(timeout=5.0)
+            return "done"
+
+        worker.device_op(blocking_op, lambda result, error: results.append((result, error)))
+        assert entered.wait(timeout=2.0), "the device_op never started"
+
+        def call_stop():
+            worker.stop(timeout=0.01)  # the old code returned after this slice
+            stop_returned.set()
+
+        stop_thread = threading.Thread(target=call_stop)
+        stop_thread.start()
+        # Wait until shutdown has actually begun, then prove stop() has not
+        # returned while the op is still blocked: 0.3 s is far longer than the
+        # 0.01 s slice the old implementation waited before giving up.
+        deadline = time.time() + 2.0
+        while not worker._stopping and time.time() < deadline:
+            time.sleep(0.01)
+        assert worker._stopping
+        assert not stop_returned.wait(timeout=0.3), "stop() returned while the op was still running"
+        assert results == []
+        release.set()
+        stop_thread.join(timeout=2.0)
+        assert not stop_thread.is_alive()
+        assert stop_returned.is_set()
+        assert not worker.is_alive()
+        assert results == [], "a callback fired after shutdown began"
+    finally:
+        release.set()
+        if stop_thread is not None:
+            stop_thread.join(timeout=2.0)
+        worker.stop()
+        worker.join(timeout=1.0)
+
+
+def test_no_result_callbacks_fire_once_stopping_is_set():
+    """lookup/rename/device_op stay silent after shutdown, success or error.
+
+    The result is computed first and checked against `_stopping` *after* the
+    (possibly slow) bridge call returns, so an op that was in flight when
+    stop() began cannot marshal a callback onto a stopped event loop.
+    """
+    from k2000.definitions import ObjectType
+
+    bridge = FakeBridge()
+    results = []
+
+    def record(tag):
+        return lambda result, error: results.append((tag, result, error))
+
+    worker = _worker(bridge, [], heartbeat=100.0, mirror_panel=False)
+    worker._stopping = True
+    # lookup: success and error
+    worker._run_command(("lookup", (ObjectType.Program, 201, record("lookup"))))
+    orig_name = bridge.object_name
+
+    def failing_name(obj_type, idno):
+        raise TimeoutError("no reply")
+
+    bridge.object_name = failing_name
+    worker._run_command(("lookup", (ObjectType.Program, 201, record("lookup-error"))))
+    bridge.object_name = orig_name
+    # device_op: success and error
+    worker._run_command(("device_op", (lambda b: "ran", record("op"))))
+
+    def boom(_bridge):
+        raise RuntimeError("device said no")
+
+    worker._run_command(("device_op", (boom, record("op-error"))))
+    # rename: success and error (Keymap, so no Program reselect is involved)
+    worker._run_command(("rename", (ObjectType.Keymap, 5, "NEW NAME", record("rename"))))
+    orig_rename = bridge.rename
+
+    def failing_rename(obj_type, idno, name):
+        raise TimeoutError("no reply")
+
+    bridge.rename = failing_rename
+    worker._run_command(("rename", (ObjectType.Keymap, 5, "NEW NAME", record("rename-error"))))
+    bridge.rename = orig_rename
+    assert results == []
+
+    # Positive control: the same calls fire normally while not stopping.
+    worker._stopping = False
+    worker._run_command(("lookup", (ObjectType.Program, 201, record("lookup"))))
+    worker._run_command(("device_op", (lambda b: "ran", record("op"))))
+    worker._run_command(("rename", (ObjectType.Keymap, 5, "NEW NAME", record("rename"))))
+    assert [r[0] for r in results] == ["lookup", "op", "rename"]
+    assert results[0][1] == "OLD NAME" and results[0][2] is None
+    assert results[1] == ("op", "ran", None)
+    assert results[2] == ("rename", "NEW NAME", None)
+
+
 def test_an_error_dialog_no_longer_reads_as_a_busy_device():
     """Regression: the markers moved to `k2kmessages`, and gained a category.
 

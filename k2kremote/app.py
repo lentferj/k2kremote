@@ -31,7 +31,9 @@ Run it::
 A keypress resolves through :mod:`k2kremote.keymap` and is handed to the
 :class:`~k2kremote.refresh.RefreshWorker`, which serializes it onto the single
 throttled output stream and schedules the screen refresh. Frames come back on
-the worker thread and are marshalled onto the UI with ``call_from_thread``.
+the worker thread and are posted onto the UI without blocking the worker
+(see :class:`WorkerDelivery` -- a blocking marshal would
+deadlock the ``join`` in ``RefreshWorker.stop`` during shutdown).
 """
 
 from __future__ import annotations
@@ -41,13 +43,14 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import numpy as np
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, VerticalScroll
+from textual.message import Message
 from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.widgets import Input, Select, Static
@@ -100,6 +103,75 @@ def _detected_image_protocol() -> str:
 
 
 _BAR_SEP = " · "  # block separator in the legend / mode bar
+
+
+class WorkerCallback(Message):
+    """A callable posted from the device worker thread to the UI thread.
+
+    This is the *only* way results travel from ``RefreshWorker`` back to the
+    widgets, and it deliberately does not use ``App.call_from_thread``: that
+    method blocks the calling thread on ``future.result()`` until the UI
+    thread runs the callback. During shutdown the UI thread is blocked in
+    ``RefreshWorker.stop``'s ``join()`` -- the one thread that could run the
+    callback is the very thread waiting for the worker -- so a blocking
+    marshal there deadlocks forever in the narrow race where the worker
+    checked ``_stopping`` just before shutdown began. ``post_message`` is
+    documented thread-safe and never waits for the UI thread: the worker
+    posts, returns, and exits, letting the join complete. Posts from the
+    single worker thread to this one pump are FIFO, so ordering (a frame
+    after the press result that preceded it, say) is preserved. Handled by
+    ``WorkerDelivery.on_worker_callback`` on the UI thread.
+    """
+
+    def __init__(self, callback: Callable[..., Any], args: Tuple[Any, ...] = ()) -> None:
+        super().__init__()
+        self.callback = callback
+        self.args = args
+
+
+class WorkerDelivery:
+    """The app-side half of the worker->UI delivery contract.
+
+    Any ``App`` that hosts a screen receiving worker results (``MacroScreen``
+    is the one outside ``K2KRemoteApp`` itself) **must** compose this mixin
+    -- ``class MyApp(WorkerDelivery, App)`` -- so that
+    :meth:`_deliver_from_worker` and the ``on_worker_callback`` handler are
+    present. Screens reach for ``self.app._deliver_from_worker(...)`` from
+    their worker-thread callbacks; without the mixin that is an
+    ``AttributeError`` on the worker thread and the result is lost.
+
+    Delivery is a non-blocking ``post_message`` onto the app's own queue,
+    which the UI thread drains in FIFO order. Never replace it with
+    ``call_from_thread``: that waits (with no timeout) for the UI thread to
+    run the callback, and during shutdown that thread is blocked in
+    ``RefreshWorker.stop()`` joining the worker -- a guaranteed deadlock in
+    the race where the worker's ``_stopping`` check passed just before
+    shutdown began. A post returns at once even then; posting while the
+    app is closing simply returns ``False`` from ``post_message``.
+    """
+
+    def _deliver_from_worker(self, callback: Callable[..., Any], *args: Any) -> bool:
+        """Post ``callback(*args)`` to run on the UI thread; never block.
+
+        Safe to call from the worker thread (or any thread). Returns
+        whether the message was queued. Callbacks that are already on the
+        UI thread should not use this -- they run immediately instead (see
+        the synchronous error paths in ``K2KRemoteApp.rename_lookup`` et al.).
+        """
+        try:
+            return self.post_message(WorkerCallback(callback, args))
+        except RuntimeError:
+            # The loop closed between the pump's closing check and its
+            # threadsafe put, mid-shutdown. The delivery is simply lost --
+            # which is fine this late -- and the worker must not be failed
+            # (or trapped) by a UI that is already going away.
+            return False
+
+    def on_worker_callback(self, event: WorkerCallback) -> None:
+        """Run a worker-posted callback. Textual dispatches this on the UI
+        thread, in the order the messages were posted."""
+        event.callback(*event.args)
+
 
 #: The settings cache this project has always used. vinsynlib's --config
 #: option has no argparse default (a library cannot know a tool's path), so
@@ -1234,7 +1306,10 @@ class MacroScreen(ModalScreen):
         self._status.update("reading the live macro table ...")
 
         def done(data, error):
-            self.app.call_from_thread(self._loaded, data, error)
+            # Runs on the worker thread. The host app must provide the
+            # WorkerDelivery contract (see WorkerDelivery): post the result
+            # to the UI thread, never block waiting for it.
+            self.app._deliver_from_worker(self._loaded, data, error)
 
         self._worker.device_op(lambda b: b.read_macro_table(), done)
 
@@ -1928,7 +2003,7 @@ class MasterFunctionScreen(ModalScreen):
         self.app.master_apply(summary, thunk, done)
 
 
-class K2KRemoteApp(App):
+class K2KRemoteApp(WorkerDelivery, App):
     """The k2kremote terminal UI."""
 
     CSS = """
@@ -2078,10 +2153,10 @@ class K2KRemoteApp(App):
 
         self._worker = RefreshWorker(
             self._bridge,
-            on_frame=lambda frame: self.call_from_thread(self.show_frame, frame),
-            on_error=lambda exc: self.call_from_thread(self._set_status, f"MIDI: {exc}"),
-            on_connection=lambda ok: self.call_from_thread(self._set_connection, ok),
-            on_waiting=lambda w: self.call_from_thread(self._set_waiting, w),
+            on_frame=lambda frame: self._deliver_from_worker(self.show_frame, frame),
+            on_error=lambda exc: self._deliver_from_worker(self._set_status, f"MIDI: {exc}"),
+            on_connection=lambda ok: self._deliver_from_worker(self._set_connection, ok),
+            on_waiting=lambda w: self._deliver_from_worker(self._set_waiting, w),
             settle=self._settle if self._settle is not None else SETTLE,
             heartbeat=None
             if self._manual_refresh
@@ -2303,13 +2378,14 @@ class K2KRemoteApp(App):
 
         ``on_result(name, error)`` always runs on the UI thread: the synchronous
         error path calls it directly, and the worker's (background-thread) result
-        is marshalled back via :meth:`call_from_thread`.
+        is posted back via :meth:`_deliver_from_worker` (a non-blocking post --
+        never a blocking marshal; see there).
         """
         if self._worker is None:
             on_result(None, "no device connected")
             return
         self._worker.lookup_name(
-            obj_type, idno, lambda n, e: self.call_from_thread(on_result, n, e)
+            obj_type, idno, lambda n, e: self._deliver_from_worker(on_result, n, e)
         )
 
     def rename_apply(self, obj_type: ObjectType, idno: int, name: str, on_result) -> None:
@@ -2322,7 +2398,7 @@ class K2KRemoteApp(App):
             on_result(None, "no device connected")
             return
         self._worker.rename(
-            obj_type, idno, name, lambda n, e: self.call_from_thread(on_result, n, e)
+            obj_type, idno, name, lambda n, e: self._deliver_from_worker(on_result, n, e)
         )
 
     # -- standalone Master object-utility tool (delete/move/delete-bank SysEx) -
@@ -2358,7 +2434,7 @@ class K2KRemoteApp(App):
         self._pause_reason = summary or "device op"
         self._worker.set_paused(True)
         self.query_one("#titlebar", Static).update(self._titlebar_text())
-        self._worker.device_op(thunk, lambda r, e: self.call_from_thread(on_result, r, e))
+        self._worker.device_op(thunk, lambda r, e: self._deliver_from_worker(on_result, r, e))
 
     def resume_mirror(self) -> None:
         """Lift an op-pause and repaint, once a screen that took the wire closes.

@@ -14,7 +14,7 @@ import threading
 from textual.app import App, ComposeResult
 from textual.widgets import Static
 
-from k2kremote.app import DiskBrowserScreen, MacroScreen
+from k2kremote.app import DiskBrowserScreen, MacroScreen, WorkerDelivery
 from k2kmaced.macfile import MacroEntry, MacroTable
 
 TABLE = MacroTable(
@@ -36,8 +36,15 @@ class StubWorker:
         threading.Thread(target=on_result, args=(self.payload, self.error), daemon=True).start()
 
 
-class Harness(App):
-    """Just enough app: the screen calls master_apply and resume_mirror."""
+class Harness(WorkerDelivery, App):
+    """Just enough app: the screen calls master_apply and resume_mirror.
+
+    WorkerDelivery is not optional garnish: MacroScreen's reload result
+    arrives on StubWorker's background thread and is delivered through
+    ``_deliver_from_worker``, which only exists via that mixin -- the same
+    contract K2KRemoteApp composes. Without it the callback raises
+    AttributeError on the stub thread and the table never loads.
+    """
 
     def __init__(self, op_result=None, op_error=None):
         super().__init__()
