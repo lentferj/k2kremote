@@ -1667,3 +1667,98 @@ def test_read_object_whole_asks_for_exactly_the_dir_size():
 
     assert asked == {"size": 540, "offset": 0}
     assert len(data) == 540
+
+
+# --- program selection: Bank Select (CC0 + CC32) then Program Change -------
+
+
+def test_select_program_sends_cc0_cc32_then_pc():
+    """Both bank selects precede the PC: a bare PC stays on the current bank."""
+    bridge = _stub_bridge()
+    bridge.select_program(207, 2)
+    assert bridge.client.midi_out.sent == [
+        [0xB2, 0, 2],  # CC0 / MSB = bank 2
+        [0xB2, 32, 2],  # CC32 / LSB = bank 2
+        [0xC2, 7],  # Program Change 7
+    ]
+
+
+def test_select_program_bank_and_pc_are_the_id_digits():
+    bridge = _stub_bridge()
+    bridge.select_program(0, 0)
+    assert bridge.client.midi_out.sent == [[0xB0, 0, 0], [0xB0, 32, 0], [0xC0, 0]]
+
+    other = _stub_bridge()
+    other.select_program(999, 0)
+    assert other.client.midi_out.sent == [[0xB0, 0, 9], [0xB0, 32, 9], [0xC0, 99]]
+
+
+def test_select_program_channel_bits_are_zero_based():
+    low = _stub_bridge()
+    low.select_program(207, 0)
+    assert low.client.midi_out.sent == [[0xB0, 0, 2], [0xB0, 32, 2], [0xC0, 7]]
+
+    high = _stub_bridge()
+    high.select_program(207, 15)
+    assert high.client.midi_out.sent == [[0xBF, 0, 2], [0xBF, 32, 2], [0xCF, 7]]
+
+
+@pytest.mark.parametrize("idno,channel", [(-1, 0), (1000, 0), (0, -1), (0, 16)])
+def test_select_program_refuses_out_of_range_and_sends_nothing(idno, channel):
+    bridge = _stub_bridge()
+    with pytest.raises(ValueError):
+        bridge.select_program(idno, channel)
+    assert bridge.client.midi_out.sent == []
+
+
+# --- BridgeConfig.channel (0-based wire value) ------------------------------
+
+
+def test_bridge_config_channel_defaults_to_zero_when_absent(tmp_path):
+    path = tmp_path / "config.toml"
+    assert BridgeConfig.load(str(path)).channel == midi_bridge.DEFAULT_CHANNEL == 0
+
+
+def test_bridge_config_channel_round_trips(tmp_path):
+    path = tmp_path / "config.toml"
+    BridgeConfig(rig="standard", port="My MIDI Port", channel=9).save(str(path))
+    loaded = BridgeConfig.load(str(path))
+    assert loaded.channel == 9
+    assert loaded.port == "My MIDI Port"  # the channel write preserved the first one
+
+
+def test_bridge_config_hand_edited_bool_channel_loads_as_zero(tmp_path):
+    """`channel = true` passes `0 <= True <= 15`, and `0xC0 | True` is channel 2."""
+    path = tmp_path / "config.toml"
+    path.write_text("channel = true\n")
+    loaded = BridgeConfig.load(str(path))
+    assert loaded.channel == 0
+    assert not isinstance(loaded.channel, bool)
+
+
+# --- effective ports, for --scan persistence -------------------------------
+
+
+def test_standard_exposes_the_same_send_and_receive_port(monkeypatch):
+    monkeypatch.setattr(midi_bridge, "rtmidi", FakeRtmidi)
+    bridge = MidiBridge.standard("My Synth")
+    assert (bridge.send_port, bridge.recv_port) == ("My Synth", "My Synth")
+
+
+def test_split_rig_exposes_the_opened_output_and_receive_interface(monkeypatch):
+    monkeypatch.setattr(midi_bridge, "rtmidi", FakeRtmidi)
+    bridge = MidiBridge.split_rig()
+    # the resolved output port, not the "k2000r" substring that matched it
+    assert bridge.send_port == "k2000r in"
+    # MultiIn may open several sub-ports; the interface selector is the
+    # receive-side identity, not one arbitrary opened sub-port name.
+    assert bridge.recv_port == "MIDI"
+
+
+def test_autodetect_exposes_the_chosen_send_and_receive_ports(monkeypatch):
+    ScanRtmidi.pending = {}
+    ScanRtmidi.respond = True
+    monkeypatch.setattr(midi_bridge, "rtmidi", ScanRtmidi)
+    bridge = MidiBridge.autodetect(scan_timeout=0.3)
+    assert bridge.send_port == "K2000 Out"
+    assert bridge.recv_port == ScanRtmidi.IN_NAMES[ScanRtmidi.K2_IN]

@@ -125,6 +125,9 @@ DEFAULT_TIMEOUT = 2.5  # a slow interface round-trip; allow margin
 # Replies are accepted from any device id (see _install_device_id_tolerance).
 DEFAULT_DEVICE_ID = 0
 BROADCAST_DEVICE_ID = 127  # MIDI broadcast; not honoured by the tested K2000R
+# MIDI channel is 0-based on the wire and 1-based on the command line (the
+# family's `validate_common` owns the 1-16 spelling); this is the wire value.
+DEFAULT_CHANNEL = 0
 
 # Defaults for a split send/receive interface (separate IN and OUT, with
 # dynamically reassigned sub-ports listened to merged via MultiIn). Used by
@@ -526,10 +529,23 @@ class MidiBridge:
     timeout. Button helpers map onto the library's ``Panel``/``ButtonEvent``.
     """
 
-    def __init__(self, client: K2000Client, description: str, timeout: float = DEFAULT_TIMEOUT):
+    def __init__(
+        self,
+        client: K2000Client,
+        description: str,
+        timeout: float = DEFAULT_TIMEOUT,
+        *,
+        send_port: Optional[str] = None,
+        recv_port: Optional[str] = None,
+    ):
         self.client = client
         self.description = description
         self.timeout = timeout
+        # The effective ports, for callers (`--scan` persistence) that need to
+        # remember the connection. `description` is prose for humans and is
+        # never parsed. None until a constructor knows the real names.
+        self.send_port = send_port
+        self.recv_port = recv_port
 
     # -- constructors --------------------------------------------------------
     @classmethod
@@ -550,7 +566,13 @@ class MidiBridge:
         client.midi_out = out
         client.midi_in = in_port
         client.port_name = port_name
-        return cls(client, f"standard:{port_name}", timeout=timeout)
+        return cls(
+            client,
+            f"standard:{port_name}",
+            timeout=timeout,
+            send_port=port_name,
+            recv_port=port_name,
+        )
 
     @classmethod
     def split_rig(
@@ -578,7 +600,17 @@ class MidiBridge:
         client.midi_out = out
         client.midi_in = MultiIn(recv_iface)
         client.port_name = f"{send_port} -> {recv_iface}"
-        return cls(client, f"split:{send_port}->{recv_iface}", timeout=timeout)
+        # `match` is the output port actually opened, not the substring that
+        # found it. The receive side is the interface selector handed to
+        # MultiIn: it may open several sub-ports, so no single opened input
+        # name is the honest identity of that side.
+        return cls(
+            client,
+            f"split:{send_port}->{recv_iface}",
+            timeout=timeout,
+            send_port=match,
+            recv_port=recv_iface,
+        )
 
     @classmethod
     def from_config(cls, config: "BridgeConfig", *, gap: float = SEND_GAP) -> "MidiBridge":
@@ -713,7 +745,13 @@ class MidiBridge:
         client.midi_out = out
         client.midi_in = MultiIn(recv_port, exact=True)
         client.port_name = f"{send_name} -> {recv_port}"
-        return cls(client, f"auto:{send_name} -> {recv_port}", timeout=timeout)
+        return cls(
+            client,
+            f"auto:{send_name} -> {recv_port}",
+            timeout=timeout,
+            send_port=send_name,
+            recv_port=recv_port,
+        )
 
     # -- screen --------------------------------------------------------------
     def get_graphics(self, timeout: Optional[float] = None):
@@ -842,6 +880,31 @@ class MidiBridge:
         for channel in range(16):
             out.send_message([0xB0 | channel, 120, 0])
             out.send_message([0xB0 | channel, 123, 0])
+
+    def select_program(self, idno: int, channel: int) -> None:
+        """Select a program by Bank Select + Program Change (fire-and-forget).
+
+        The K2000 obeys **both** CC0 (MSB) and CC32 (LSB), and the bank is the
+        hundreds digit of the program id -- ``bank = idno // 100``,
+        ``PC = idno % 100``. A bare PC stays on the *current* bank (measured:
+        ``PC 0`` selected ``100 Cheeze``), so both bank-select messages must go
+        out before the PC. Verified on the K2000R; the evidence is recorded in
+        ``docs/RESOLUTION_NOTES.md`` §77.
+
+        ``channel`` is 0-based on the wire. The K2000 does not acknowledge a
+        PC, so there is nothing to wait for. These are ordinary MIDI messages
+        (not SysEx), sent through the same ``ThrottledOut`` as :meth:`panic`,
+        which passes them through without the SysEx gap.
+        """
+        if not 0 <= idno <= 999:
+            raise ValueError(f"idno must be 0-999, got {idno!r}")
+        if not 0 <= channel <= 15:
+            raise ValueError(f"channel must be 0-15 (0-based wire value), got {channel!r}")
+        bank, pc = divmod(idno, 100)
+        out = self.client.midi_out
+        out.send_message([0xB0 | channel, 0, bank])  # CC0 / MSB
+        out.send_message([0xB0 | channel, 32, bank])  # CC32 / LSB
+        out.send_message([0xC0 | channel, pc])  # Program Change
 
     def alpha_wheel(self, clicks: int) -> None:
         """Turn the alpha wheel by ``clicks`` (negative = left).
@@ -1404,8 +1467,8 @@ class BridgeConfig:
     parse, so the cache heals instead of staying broken until somebody deletes
     it by hand.
 
-    The keys are unchanged: ``rig``, ``port``, ``send_port``, ``recv_iface``
-    and ``device_id``, with the same defaults.
+    The keys are ``rig``, ``port``, ``send_port``, ``recv_iface``,
+    ``device_id`` and ``channel``, with the same defaults.
     """
 
     def __init__(
@@ -1416,12 +1479,14 @@ class BridgeConfig:
         send_port: str = SPLIT_SEND_PORT,
         recv_iface: str = SPLIT_RECV_IFACE,
         device_id: int = DEFAULT_DEVICE_ID,
+        channel: int = DEFAULT_CHANNEL,
     ):
         self.rig = rig
         self.port = port
         self.send_port = send_port
         self.recv_iface = recv_iface
         self.device_id = device_id
+        self.channel = channel
 
     @classmethod
     def load(cls, path: str) -> "BridgeConfig":
@@ -1431,6 +1496,13 @@ class BridgeConfig:
         lets a hand-edited ``device_id = true`` through, and a bool is device 1
         on the wire, which is a real device and the wrong one. The library's
         own accessor does that range-and-type check.
+
+        ``channel`` is read through ``_SETTINGS.load_channel`` for the same
+        reason, and a sharper one: ``isinstance(True, int)`` is true and
+        ``0 <= True <= 15`` passes, so a hand-edited ``channel = true`` would
+        otherwise load as ``True`` and ``0xC0 | True`` is wire channel 2 -- a
+        wrong channel silently selects nothing (or the wrong instrument).
+        The accessor refuses the bool, and ``None`` means the default.
         """
         data = _SETTINGS.read(path)[0]
 
@@ -1439,24 +1511,34 @@ class BridgeConfig:
         recv_iface = data.get("recv_iface")
         remembered_port = data.get("port")
         device_id = _SETTINGS.load_device_id(path)
+        channel = _SETTINGS.load_channel(path)
         return cls(
             rig=rig if isinstance(rig, str) else "standard",
             port=remembered_port if isinstance(remembered_port, str) and remembered_port else None,
             send_port=send_port if isinstance(send_port, str) else SPLIT_SEND_PORT,
             recv_iface=recv_iface if isinstance(recv_iface, str) else SPLIT_RECV_IFACE,
             device_id=DEFAULT_DEVICE_ID if device_id is None else device_id,
+            channel=DEFAULT_CHANNEL if channel is None else channel,
         )
 
     def save(self, path: str) -> None:
         """Merge this selection into the cache, escaping every string.
 
-        One write, through the library, which refuses to overwrite a file it
-        cannot parse and escapes a quote or a backslash in a port name rather
-        than producing a file that is not TOML. ``port`` is passed through
-        even when ``None``: the library treats a ``None`` value as "remove
-        this key", so a split rig saved after a standard one drops the stale
-        output port instead of leaving it to be read back as the next run's
-        selection. Every other key is merged, so existing keys are preserved.
+        The connection keys go out in one write, through the library, which
+        refuses to overwrite a file it cannot parse and escapes a quote or a
+        backslash in a port name rather than producing a file that is not TOML.
+        ``port`` is passed through even when ``None``: the library treats a
+        ``None`` value as "remove this key", so a split rig saved after a
+        standard one drops the stale output port instead of leaving it to be
+        read back as the next run's selection. Every other key is merged, so
+        existing keys are preserved.
+
+        ``channel`` is then written by ``_SETTINGS.save_channel``: two library
+        calls, two atomic read-modify-write passes. That is deliberate -- the
+        channel must be written by the same validated accessor that reads it
+        (``load_channel``), and the generic ``update`` has no bool/range check,
+        so passing ``channel=`` here would reopen the ``channel = true`` trap
+        on the write side. Each pass merges, so the second preserves the first.
         """
         _SETTINGS.update(
             path,
@@ -1466,6 +1548,7 @@ class BridgeConfig:
             recv_iface=self.recv_iface,
             device_id=self.device_id,
         )
+        _SETTINGS.save_channel(self.channel, path)
 
 
 def _main(argv: List[str]) -> None:
