@@ -65,6 +65,7 @@ from k2000.definitions import Button, ObjectType
 
 from k2kremote import braille, keymap, name_cursor, screenshot, text_entry
 from k2kremote.name_cursor import NameCursor
+from k2kremote.program_browser import ProgramBrowserScreen
 from k2kremote.refresh import Frame, RefreshWorker
 from vinsynlib.cli import (
     add_common_arguments,
@@ -2052,6 +2053,9 @@ class K2KRemoteApp(WorkerDelivery, App):
         # F7 Edit, F8 Exit, F9 name, F10 view, F11 master, F12 png — and F1-F6
         # are the soft keys. Binding the macro table to F8 shadowed Exit.
         ("ctrl+k", "macro_table", "Macro table"),
+        # Ctrl+b, not an F-key either: every F-key is already the K2000's own
+        # panel or another tool (see the Ctrl+k comment above).
+        ("ctrl+b", "program_browser", "Program browser"),
     ]
 
     def __init__(
@@ -2069,6 +2073,7 @@ class K2KRemoteApp(WorkerDelivery, App):
         super_alt_keys: bool = False,
         manual_refresh: bool = False,
         mirror_panel: bool = True,
+        channel: int = 0,
     ):
         super().__init__()
         self._bridge = bridge
@@ -2082,6 +2087,8 @@ class K2KRemoteApp(WorkerDelivery, App):
         # the K2000 during a destructive op. See refresh.RefreshWorker.
         self._manual_refresh = manual_refresh
         self._mirror_panel = mirror_panel
+        # 0-based Program Change wire channel; displayed +1 (as --channel typed).
+        self.channel = channel
         # --alt-keys: show the F-key alternates (a-h soft keys, Ctrl-chords) in the
         # soft bar + legend, for terminals that swallow the F-keys. The Alt+letter
         # mode chords are left as-is.
@@ -2420,6 +2427,18 @@ class K2KRemoteApp(WorkerDelivery, App):
             self._set_status(" macro table needs a connected device")
             return
         self.push_screen(MacroScreen(self._worker))
+
+    def action_program_browser(self) -> None:
+        """Open the live program browser — a read-only census plus PC selection.
+
+        Lists what the running K2000 holds now, ROM and RAM alike; RAM contents
+        are not persisted, so nothing here is saved anywhere. Selecting a
+        program stays open by design, so another can be auditioned at once.
+        """
+        if self._worker is None:
+            self._set_status(" program browser needs a connected device")
+            return
+        self.push_screen(ProgramBrowserScreen(self, self.channel))
 
     def action_master_functions(self) -> None:
         """Open the Master functions tool (delete / move / delete-bank via SysEx)."""
@@ -3267,6 +3286,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         install_clean_exit(bridge.close)
     settle = args.settle / 1000.0 if args.settle is not None else None
     heartbeat = args.heartbeat / 1000.0 if args.heartbeat is not None else None
+    # Effective 0-based channel for the program browser. resolve_config is
+    # read-only, so a second call here (``_build_bridge`` resolves internally)
+    # is safe and keeps ``_build_bridge(args)`` a one-argument call.
+    channel = resolve_config(args).channel
     app = K2KRemoteApp(
         bridge=bridge,
         demo=args.demo,
@@ -3280,6 +3303,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         super_alt_keys=args.super_alt_keys,
         manual_refresh=args.manual_refresh,
         mirror_panel=not args.no_panel_mirror,
+        channel=channel,
     )
     try:
         app.run()

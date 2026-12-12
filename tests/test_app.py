@@ -1655,12 +1655,15 @@ def test_the_grouped_legend_is_capped_at_four_lines_with_a_pointer():
     """The family caps the legend; this project picks four lines and keeps the
     fold group-aware.
 
-    Four is measured, not guessed: at 98 usable columns -- a 100-column window
+    Four is measured, not guessed: at 102 usable columns -- a 104-column window
     -- both the normal and the ``--alt-keys`` grouping take exactly four lines,
-    so they are shown whole there. Narrower, the family's cut applies: whole
-    lines are kept, the next is cut back to its last complete hint, and the
-    pointer is appended. No half hint is ever shown, and no key is dropped
-    silently -- the pointer says where the rest live.
+    so they are shown whole there. (It was 98 before the program browser added
+    ``Ctrl+b programs``; that app-actions group is now 102 columns on its own,
+    and a group is never split, so the threshold moved with it.) Narrower, the
+    family's cut applies: whole lines are kept, the next is cut back to its
+    last complete hint, and the pointer is appended. No half hint is ever
+    shown, and no key is dropped silently -- the pointer says where the rest
+    live.
     """
     from k2kremote import keymap
     from k2kremote.app import KeyHints, cap_hint_lines, wrap_groups
@@ -1674,10 +1677,10 @@ def test_the_grouped_legend_is_capped_at_four_lines_with_a_pointer():
     assert "?" not in KeyHints.MORE
     more = KeyHints.MORE
 
-    # At 98 usable columns both legends fit whole: four lines, no pointer.
+    # At 102 usable columns both legends fit whole: four lines, no pointer.
     for groups in (keymap.LEGEND_GROUPS, keymap.LEGEND_GROUPS_ALT):
         rendered = cap_hint_lines(
-            wrap_groups(groups, 98), 98, " · ", max_lines=KeyHints.MAX_LINES, more=more
+            wrap_groups(groups, 102), 102, " · ", max_lines=KeyHints.MAX_LINES, more=more
         )
         lines = rendered.split("\n")
         assert len(lines) <= 4

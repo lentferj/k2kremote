@@ -221,7 +221,15 @@ LEGEND_GROUPS: Tuple[Tuple[str, ...], ...] = (
     # instrument's Exit button, not a way out of this program. So the app's own
     # quit belongs here, spelled out: without it the only visible "Exit" is the
     # one that does something else entirely.
-    ("Alt+x panic", "p pause", "Ctrl+r refresh", "Ctrl+o rename", "Ctrl+k macro", "Ctrl+c quit"),
+    (
+        "Alt+x panic",
+        "p pause",
+        "Ctrl+r refresh",
+        "Ctrl+o rename",
+        "Ctrl+k macro",
+        "Ctrl+b programs",
+        "Ctrl+c quit",
+    ),
 )
 LEGEND_BLOCKS: Tuple[str, ...] = tuple(b for g in LEGEND_GROUPS for b in g)
 LEGEND = " · ".join(LEGEND_BLOCKS)
