@@ -56,6 +56,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Container
@@ -176,6 +177,12 @@ class ProgramBrowserScreen(ModalScreen):
         #: first bank back (usually bank 0) long before the preserved
         #: program's own bank arrives. Cleared when the census finishes.
         self._refresh_anchor: int | None = None
+        #: True once the chained census has reached its last bank.
+        self._census_complete = False
+        #: The exact status text the last tally wrote. A filter change may
+        #: restate the row count only while that tally is still what is shown,
+        #: so a selection confirmation or an error is never overwritten by it.
+        self._last_tally: str | None = None
         #: Per-bank problem notes ("bank 3 listing possibly incomplete",
         #: "bank 4 listing failed: ..."), kept in the status until the next
         #: census replaces them. A note is shown, never swallowed.
@@ -360,6 +367,8 @@ class ProgramBrowserScreen(ModalScreen):
         self._refresh_anchor = preserve_idno
         self._programs_by_id.clear()
         self._notes.clear()
+        self._census_complete = False
+        self._last_tally = None
         self._rebuild_table(preserve_idno)
         self._census_bank(0, generation)
 
@@ -417,19 +426,43 @@ class ProgramBrowserScreen(ModalScreen):
         if next_bank < _BANK_COUNT:
             self._census_bank(next_bank, generation)
         else:
-            count = len(self._programs_by_id)
-            # The table may be filtered: say how many rows that is, so the
-            # number in the status cannot contradict what is on screen.
-            shown = len(self._visible_programs())
-            tally = f"{count} program(s) listed"
-            if shown != count:
-                tally += f" ({shown} shown)"
-            self._set_status(self._with_notes(tally))
+            self._census_complete = True
+            tally = self._tally_text()
+            self._last_tally = tally
+            self._set_status(tally)
             # The last rebuild has already restored the anchor if the
             # program is still there; either way it must not leak into the
             # next ordinary rebuild (a filter change, say) as a stale
             # instruction to jump the cursor back.
             self._refresh_anchor = None
+
+    def _tally_text(self) -> str:
+        """The census tally, stating the filtered subset when one is active.
+
+        The table may be filtered, so the count in the status must not
+        contradict the rows on screen.
+        """
+        count = len(self._programs_by_id)
+        shown = len(self._visible_programs())
+        tally = f"{count} program(s) listed"
+        if shown != count:
+            tally += f" ({shown} shown)"
+        return self._with_notes(tally)
+
+    def _refresh_tally(self) -> None:
+        """Restate the tally after a filter edit, if that is what is on screen.
+
+        Only when the visible status is still the tally: replacing a selection
+        confirmation or an error with a row count would answer a question the
+        user did not ask.
+        """
+        if not self._census_complete or self._last_tally is None:
+            return
+        if str(self._status.content) != self._last_tally:
+            return
+        tally = self._tally_text()
+        self._last_tally = tally
+        self._set_status(tally)
 
     # -- rows ----------------------------------------------------------------
 
@@ -461,9 +494,11 @@ class ProgramBrowserScreen(ModalScreen):
             self._table.add_row(
                 str(bank),
                 str(info.idno),
-                # The device space-pads names to width; the padding is not
-                # part of the name (and must not defeat filtering/sorting).
-                (info.name or "").rstrip(),
+                # A name is arbitrary printable ASCII, and `[` `]` are on the
+                # K2000's own naming pad. A plain str is parsed as Rich markup,
+                # so a name like `Pad[/x]` raised MarkupError and took the app
+                # down; Text renders the characters literally.
+                Text((info.name or "").rstrip(), no_wrap=True),
                 str(pc),
                 str(bank),
                 str(bank),
@@ -475,6 +510,7 @@ class ProgramBrowserScreen(ModalScreen):
                     self._table.move_cursor(row=row, animate=False)
                     break
         self._update_detail()
+        self._refresh_tally()
 
     def _visible_programs(self) -> list[Info]:
         """Census rows in the current sort order, matching the filter text."""

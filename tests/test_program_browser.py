@@ -409,3 +409,67 @@ async def test_final_count_states_the_filtered_subset():
 
     status = str(screen._status.content)
     assert "2 program(s) listed (1 shown)" in status
+
+
+@pytest.mark.asyncio
+async def test_bracket_names_render_literally():
+    """`[` and `]` are on the K2000's naming pad, so they occur in real names.
+
+    A plain str cell is parsed as Rich markup: `Pad[/x]` raised MarkupError and
+    took the browser down, and `[b]Pad` silently lost its first three chars.
+    """
+    names = ["Pad[/x]", "[b]Bold", "Square [A]"]
+    banks = {
+        i: [Info(ObjectType.Program, 100 + i, 512, False, f"{name:<16}")]
+        for i, name in enumerate(names)
+    }
+    app = Harness(bridge=FakeBridge(banks=banks))
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        assert screen._table.row_count == 3
+        assert [_cell(screen, row, 2) for row in range(3)] == names
+
+
+@pytest.mark.asyncio
+async def test_tally_follows_the_filter_after_the_census():
+    """Changing the filter must restate the row count, not leave it stale."""
+    programs = [
+        Info(ObjectType.Program, 100, 512, False, "Alpha          "),
+        Info(ObjectType.Program, 200, 512, True, "Beta           "),
+    ]
+    app = Harness(bridge=FakeBridge(banks={1: [programs[0]], 2: [programs[1]]}))
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+
+        screen._filter_input.value = "alpha"
+        await pilot.pause()
+        assert "2 program(s) listed (1 shown)" in str(screen._status.content)
+
+        screen._filter_input.value = ""
+        await pilot.pause()
+        status = str(screen._status.content)
+        assert "2 program(s) listed" in status
+        assert "(1 shown)" not in status
+
+
+@pytest.mark.asyncio
+async def test_tally_does_not_overwrite_a_selection_message():
+    """The count may update a count, never a confirmation the user asked for."""
+    rom = Info(ObjectType.Program, 100, 512, False, "Alpha          ")
+    app = Harness(bridge=FakeBridge(banks={1: [rom]}), channel=0)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        screen._table.move_cursor(row=0, animate=False)
+        await pilot.pause()
+        screen.action_select()
+        await pilot.pause()
+        await pilot.pause()
+        selected = str(screen._status.content)
+        assert selected.startswith("selected 100")
+
+        screen._filter_input.value = "zzz"
+        await pilot.pause()
+        assert str(screen._status.content) == selected

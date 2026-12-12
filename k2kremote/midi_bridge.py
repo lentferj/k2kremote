@@ -362,8 +362,19 @@ class MultiIn:
     def __init__(self, name: str, *, exact: bool = False):
         self.ports: List[rtmidi.MidiIn] = []
         opened: List[str] = []
-        for port_name in _enum_in():
-            matches = (port_name == name) if exact else (name.lower() in port_name.lower())
+        names = _enum_in()
+        # A name that exists verbatim wins over one it merely contains. A
+        # saved `--scan` result is the port the device actually answered on,
+        # and "Interface In 1" is a substring of "Interface In 10" -- opening
+        # both (or the wrong one) reconnects to a port that was never probed.
+        # The substring rule stays for an interface selector like "MIDI",
+        # which names no single port and is meant to merge its sub-ports.
+        prefer_exact = any(port_name == name for port_name in names)
+        for port_name in names:
+            if exact or prefer_exact:
+                matches = port_name == name
+            else:
+                matches = name.lower() in port_name.lower()
             if not matches:
                 continue
             port = rtmidi.MidiIn(queue_size_limit=8192)
@@ -591,7 +602,14 @@ class MidiBridge:
         config file with ``rig = "split"``."""
         _install_device_id_tolerance()
         out_names = _enum_out()
-        match = next((n for n in out_names if send_port.lower() in n.lower()), None)
+        # Exact name first. A saved `--scan` result is the port the device
+        # answered on, and "Interface Out 1" is a prefix of "Interface Out
+        # 10": substring-first would silently reconnect to the wrong output on
+        # the next launch. The substring fallback is for a short configured
+        # selector like the default "k2000r".
+        match = next((n for n in out_names if n == send_port), None)
+        if match is None:
+            match = next((n for n in out_names if send_port.lower() in n.lower()), None)
         if match is None:
             raise RuntimeError(f"no output port matching {send_port!r}; have {out_names}")
         out = ThrottledOut(_open_out(match), gap=gap, device_id=device_id)

@@ -2433,9 +2433,25 @@ class K2KRemoteApp(WorkerDelivery, App):
         Lists what the running K2000 holds now, ROM and RAM alike; RAM contents
         are not persisted, so nothing here is saved anywhere. Selecting a
         program stays open by design, so another can be auditioned at once.
+
+        Refused in the two states where device traffic is the documented way to
+        lock the instrument up. ``device_op`` runs even while paused, so
+        opening the browser would otherwise send DIRBANK into a SCSI operation
+        the user paused for, or into a destructive confirm screen.
         """
         if self._worker is None:
             self._set_status(" program browser needs a connected device")
+            return
+        if self._worker.danger:
+            self._set_status(
+                " program browser: a confirmation screen is up; finish or leave it first"
+            )
+            return
+        if self._user_held_pause and self._pause_reason == "disk op":
+            self._set_status(
+                " program browser: the mirror is paused for a disk operation; "
+                "press p when it has finished"
+            )
             return
         self.push_screen(ProgramBrowserScreen(self, self.channel))
 

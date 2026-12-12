@@ -1762,3 +1762,78 @@ def test_autodetect_exposes_the_chosen_send_and_receive_ports(monkeypatch):
     bridge = MidiBridge.autodetect(scan_timeout=0.3)
     assert bridge.send_port == "K2000 Out"
     assert bridge.recv_port == ScanRtmidi.IN_NAMES[ScanRtmidi.K2_IN]
+
+
+# --- a saved scan result reconnects to the exact port it probed ------------
+
+
+def test_split_rig_prefers_an_exact_saved_output_name(monkeypatch):
+    """`Interface Out 1` is a prefix of `Interface Out 10`.
+
+    `--scan` saves the output the device answered on. Matching it as a
+    substring reconnected the next launch to the wrong port when both were
+    enumerated and the longer name came first.
+    """
+    opened = []
+    monkeypatch.setattr(midi_bridge, "_enum_out", lambda: ["Interface Out 10", "Interface Out 1"])
+    monkeypatch.setattr(midi_bridge, "_open_out", lambda name: opened.append(name) or FakePort())
+    monkeypatch.setattr(
+        midi_bridge, "MultiIn", lambda name, **kw: SimpleNamespace(get_message=lambda: None)
+    )
+
+    bridge = MidiBridge.split_rig(send_port="Interface Out 1", recv_iface="Interface In 1")
+
+    assert opened == ["Interface Out 1"]
+    assert bridge.send_port == "Interface Out 1"
+
+
+def test_split_rig_still_accepts_a_short_configured_selector(monkeypatch):
+    """The default `k2000r` names no port exactly; the substring rule stays."""
+    opened = []
+    monkeypatch.setattr(midi_bridge, "_enum_out", lambda: ["K2000R Out"])
+    monkeypatch.setattr(midi_bridge, "_open_out", lambda name: opened.append(name) or FakePort())
+    monkeypatch.setattr(
+        midi_bridge, "MultiIn", lambda name, **kw: SimpleNamespace(get_message=lambda: None)
+    )
+
+    MidiBridge.split_rig(send_port="k2000r", recv_iface="MIDI")
+
+    assert opened == ["K2000R Out"]
+
+
+def test_multi_in_prefers_an_exact_port_name(monkeypatch):
+    """Listening on `Interface In 10` as well is not harmless: it is not probed."""
+
+    class Colliding:
+        NAMES = ["Interface In 10", "Interface In 1"]
+
+        def __init__(self, queue_size_limit=None):
+            self.opened = None
+
+        def get_ports(self):
+            return list(self.NAMES)
+
+        def open_port(self, index):
+            self.opened = index
+
+        def ignore_types(self, **kwargs):
+            pass
+
+        def get_message(self):
+            return None
+
+    monkeypatch.setattr(midi_bridge.rtmidi, "MidiIn", Colliding)
+
+    multi = MultiIn("Interface In 1")
+
+    assert [port.opened for port in multi.ports] == [1]
+
+
+def test_multi_in_merges_when_the_selector_names_no_single_port(monkeypatch):
+    """An interface selector like `MIDI` still opens every matching sub-port."""
+    FakeMidiIn._registry = {}
+    monkeypatch.setattr(midi_bridge.rtmidi, "MidiIn", FakeMidiIn)
+
+    multi = MultiIn("USB MIDI")
+
+    assert len(multi.ports) == 2

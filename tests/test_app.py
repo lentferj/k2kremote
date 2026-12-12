@@ -2122,3 +2122,80 @@ async def test_borrowing_the_wire_keeps_a_user_pause_reason():
 
     assert app._pause_reason == "manual"
     assert app._worker.paused is True
+
+
+@pytest.mark.asyncio
+async def test_program_browser_refuses_while_a_disk_operation_is_held():
+    """device_op runs even paused: opening the browser would poll a busy K2000."""
+    from k2kremote.app import K2KRemoteApp
+    from k2kremote.program_browser import ProgramBrowserScreen
+
+    class StubWorker:
+        danger = False
+        paused = True
+
+        def set_paused(self, p):
+            pass
+
+        def device_op(self, fn, on_result):
+            pass
+
+        def set_prioritize_graphics(self, on):
+            pass
+
+        def force_refresh(self):
+            pass
+
+        def stop(self):
+            pass
+
+    app = K2KRemoteApp(demo=True)
+    app._worker = StubWorker()
+    app._user_held_pause = True
+    app._pause_reason = "disk op"
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.action_program_browser()
+        await pilot.pause()
+        assert not isinstance(app.screen, ProgramBrowserScreen)
+        assert "disk operation" in app.last_status
+
+        # The user's `p` lifts the hold; the browser is reachable again.
+        app._user_held_pause = False
+        app._pause_reason = "manual"
+        app.action_program_browser()
+        await pilot.pause()
+        assert isinstance(app.screen, ProgramBrowserScreen)
+
+
+@pytest.mark.asyncio
+async def test_program_browser_refuses_on_a_confirmation_screen():
+    from k2kremote.app import K2KRemoteApp
+    from k2kremote.program_browser import ProgramBrowserScreen
+
+    class StubWorker:
+        danger = True
+        paused = False
+
+        def set_paused(self, p):
+            pass
+
+        def set_prioritize_graphics(self, on):
+            pass
+
+        def force_refresh(self):
+            pass
+
+        def stop(self):
+            pass
+
+    app = K2KRemoteApp(demo=True)
+    app._worker = StubWorker()
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.action_program_browser()
+        await pilot.pause()
+        assert not isinstance(app.screen, ProgramBrowserScreen)
+        assert "confirmation screen" in app.last_status
