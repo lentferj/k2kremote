@@ -62,10 +62,24 @@ def test_describe_reports_a_wheel_turn_as_a_wheel_turn():
     The K2000 puts `button=ChanBankDec` in a wheel event and `wheel=+63` in a
     button event. Printing both unqualified is how filler gets read as a
     reading — this project already lost time to exactly that."""
-    message = Panel([ButtonEvent(ButtonEventType.Down, Button.ChanBankDec, 7)])
+    message = Panel([ButtonEvent(ButtonEventType.AlphaWheel, Button.ChanBankDec, 7)])
     line = monitor.describe(message.encode(), "in")
     assert "wheel +7" in line
     assert "ChanBankDec" not in line
+
+
+def test_describe_does_not_render_a_button_press_as_a_wheel_turn():
+    """A button event's click count is filler (+63 from the device's 0x7F).
+
+    Branching on the value instead of the event type printed a physical Enter
+    press as "wheel +63" and lost the button name -- the one thing `learn`
+    exists to show.
+    """
+    message = Panel([ButtonEvent(ButtonEventType.Down, Button.Enter, 63)])
+    line = monitor.describe(message.encode(), "in")
+    assert "Enter Down" in line
+    assert "wheel" not in line
+    assert "+63" not in line
 
 
 def test_describe_summarises_an_info_reply():

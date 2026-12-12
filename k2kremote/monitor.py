@@ -90,6 +90,7 @@ import time
 from typing import List, Optional, Tuple
 
 from k2000 import messages as _messages
+from k2000.definitions import ButtonEventType
 from k2000.messages import SysexMessage
 from vinsynlib.cli import add_common_arguments, make_parser
 from vinsynlib.midi import install_clean_exit
@@ -144,13 +145,18 @@ def decode(data: bytes):
 def _panel_detail(message) -> str:
     parts = []
     for event in getattr(message, "button_events", []) or []:
+        event_type = getattr(event, "event_type", None)
         button = getattr(getattr(event, "button", None), "name", "?")
-        kind = getattr(getattr(event, "event_type", None), "name", "?")
+        kind = getattr(event_type, "name", "?")
         clicks = getattr(event, "alpha_wheel_clicks", 0)
         # On an inbound PANEL the irrelevant field is filler, not data: button
-        # events carry wheel=+63 and wheel events carry button=ChanBankDec.
-        # Printing both unqualified is how that filler gets read as a reading.
-        if clicks:
+        # events carry wheel=+63 (the device sends 0x7F and the decoder
+        # subtracts 64), and wheel events carry a meaningless button code
+        # (ChanBankDec). The event TYPE is the discriminator, never the value:
+        # branching on `clicks` printed a physical Enter press as "wheel +63"
+        # and dropped the button name -- which defeats `learn`, whose whole job
+        # is naming panel presses.
+        if event_type is ButtonEventType.AlphaWheel:
             parts.append(f"wheel {clicks:+d}")
         else:
             parts.append(f"{button} {kind}")
