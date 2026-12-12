@@ -78,7 +78,7 @@ async def _wait_census(pilot, screen, tries=300):
         await pilot.pause(0.02)
         if screen._is_closed:
             return False
-        if "listed" in str(screen._status.content):
+        if "listed" in screen._status_text:
             return True
     return False
 
@@ -162,7 +162,7 @@ async def test_progress_and_notes(monkeypatch):
         screen = await _open(app)
         assert await _wait_census(pilot, screen)
 
-    status = str(screen._status.content)
+    status = screen._status_text
     assert "bank 2 listing possibly incomplete" in status
     assert "bank 5 listing failed: ValueError: boom" in status
     # rows from the incomplete bank are kept, not discarded
@@ -277,7 +277,7 @@ async def test_selection_enter():
 
         assert bridge.select_calls == [(100, 2)]
         assert app.screen is screen  # stays open
-        status = str(screen._status.content)
+        status = screen._status_text
         assert status == "selected 100 — bank 01, PC 00, LSB/MSB 01, channel 3"
 
 
@@ -354,7 +354,7 @@ async def test_no_worker_host():
         await pilot.pause()
         assert screen._is_closed
         assert app.resumed == 0
-        assert "program browser needs a connected K2000" in str(screen._status.content)
+        assert "program browser needs a connected K2000" in screen._status_text
 
 
 # --- 10. stale census -------------------------------------------------------
@@ -400,14 +400,14 @@ async def test_final_count_states_the_filtered_subset():
     async with app.run_test() as pilot:
         screen = await _open(app)
         assert await _wait_census(pilot, screen)
-        assert "2 program(s) listed" in str(screen._status.content)
+        assert "2 program(s) listed" in screen._status_text
 
         screen._filter_input.value = "alpha"
         await pilot.pause()
         screen.action_refresh()
         assert await _wait_census(pilot, screen)
 
-    status = str(screen._status.content)
+    status = screen._status_text
     assert "2 program(s) listed (1 shown)" in status
 
 
@@ -445,11 +445,11 @@ async def test_tally_follows_the_filter_after_the_census():
 
         screen._filter_input.value = "alpha"
         await pilot.pause()
-        assert "2 program(s) listed (1 shown)" in str(screen._status.content)
+        assert "2 program(s) listed (1 shown)" in screen._status_text
 
         screen._filter_input.value = ""
         await pilot.pause()
-        status = str(screen._status.content)
+        status = screen._status_text
         assert "2 program(s) listed" in status
         assert "(1 shown)" not in status
 

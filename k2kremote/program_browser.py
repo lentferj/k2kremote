@@ -163,6 +163,11 @@ class ProgramBrowserScreen(ModalScreen):
         self._table.add_columns("Bank", "ID", "Name", "PC", "LSB", "MSB", "Loc")
         self._detail = Static("", id="programdetail")
         self._status = Static("", id="programstatus")
+        #: The text currently in the status widget, tracked here rather than
+        #: read back from it: ``Static.content`` is not in the oldest Textual
+        #: this project allows (``textual>=0.80``), and the tally check below
+        #: only needs the string.
+        self._status_text = ""
         #: Census result, keyed by id so a bank re-reported mid-refresh
         #: replaces rather than duplicates its row.
         self._programs_by_id: dict[int, Info] = {}
@@ -458,7 +463,7 @@ class ProgramBrowserScreen(ModalScreen):
         """
         if not self._census_complete or self._last_tally is None:
             return
-        if str(self._status.content) != self._last_tally:
+        if self._status_text != self._last_tally:
             return
         tally = self._tally_text()
         self._last_tally = tally
@@ -568,6 +573,9 @@ class ProgramBrowserScreen(ModalScreen):
         )
 
     def _set_status(self, text: str) -> None:
+        # Tracked locally instead of read back from the widget: see the
+        # `_status_text` note in __init__ (Textual floor).
+        self._status_text = text
         self._status.update(text)
 
     def _with_notes(self, text: str) -> str:
