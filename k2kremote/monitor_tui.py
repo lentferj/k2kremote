@@ -21,9 +21,14 @@ uses but this codebase does not.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
+from collections import deque
 from typing import Callable, List, Optional
+
+from textual.css.query import NoMatches
+from textual.message import Message
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -34,6 +39,23 @@ from textual.widgets import DataTable, Input, Static
 from k2000.definitions import ObjectType
 from k2kremote import k2kfields
 from k2kremote.monitor import describe
+
+
+class DeviceResult(Message, bubble=False):
+    """Carries one `_DeviceWorker` result back to the UI thread.
+
+    `MonitorTuiApp.call_from_thread`'s blocking wait is what made shutdown
+    unsafe: a result marshalled while the UI thread was inside `join()` could
+    never run. Posting this message instead goes through the pump's
+    thread-safe queue (`loop.call_soon_threadsafe`), which never waits for the
+    loop to be free, so a device thread can never block on the UI thread.
+    """
+
+    def __init__(self, callback: Callable, result, error) -> None:
+        super().__init__()
+        self.callback = callback
+        self.result = result
+        self.error = error
 
 
 class _DeviceWorker(threading.Thread):
@@ -95,16 +117,25 @@ class _DeviceWorker(threading.Thread):
         `on_unmount` used to return with an op still in flight, and `k2kmon`'s
         own `finally: bridge.close()` then deleted the rtmidi ports underneath
         it -- a use-after-free inside a C extension, not a Python exception.
-        The `_stop` check around `on_result` is the other half: callbacks
-        marshal onto the event loop with `call_from_thread`, and after
-        shutdown there is no loop to take them (and, while this join is
-        running, no loop to take them *from* -- which is what would turn the
-        join into a deadlock).
+        Results no longer marshal through `call_from_thread` (which blocks on
+        the UI loop): they are posted as `DeviceResult` messages via the pump's
+        thread-safe queue, so a device thread can never wait on the UI thread.
+        The `_stopping` check around `on_result` still keeps a result from being
+        posted after shutdown has begun, and the join loops below stay
+        deadlock-free because no posted message needs the loop to be free.
         """
         self._stopping.set()
         self._wake.set()
         if self.is_alive() and threading.current_thread() is not self:
-            self.join(timeout)
+            # Do not return while the thread is still alive: `k2kmon`'s own
+            # `finally: bridge.close()` runs the moment this returns and would
+            # delete the rtmidi ports underneath a device op still in flight --
+            # a use-after-free in a C extension. Loop on join() instead of
+            # giving up after one shot; each exchange is bounded by the device
+            # timeouts, so this wait is bounded too. `timeout` stays accepted
+            # for compatibility. Self-join is a no-op.
+            while self.is_alive():
+                self.join(timeout)
 
 
 class PatchScreen(ModalScreen):
@@ -231,6 +262,12 @@ class WatchScreen(ModalScreen):
         self._log = Static("", id="watchlog")
         self._stopping = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        #: Cross-thread buffer: the poll thread only ever *appends* to this
+        #: deque (append is thread-safe in CPython), and the UI thread drains
+        #: it on a timer. No callback is ever marshalled onto the loop, so a
+        #: line arriving during teardown cannot deadlock `on_unmount`'s join.
+        self._pending: "deque[str]" = deque()
+        self._drain_timer = None
 
     def compose(self) -> ComposeResult:
         with Container(id="watchbox"):
@@ -240,13 +277,23 @@ class WatchScreen(ModalScreen):
     def on_mount(self) -> None:
         self._thread = threading.Thread(target=self._poll, daemon=True)
         self._thread.start()
+        # Drain the cross-thread deque on the UI thread instead of marshalling
+        # each line with call_from_thread. Lines land up to one tick later.
+        self._drain_timer = self.set_interval(0.1, self._drain)
 
     def on_unmount(self) -> None:
         # Joined, not just signalled: this thread reads `bridge.client.midi_in`
         # directly, and the app's teardown closes the bridge right behind us.
         self._stopping.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(2.0)
+        if self._drain_timer is not None:
+            self._drain_timer.stop()
+            self._drain_timer = None
+        if self._thread is not None:
+            # The poll thread never marshals onto the loop, so joining it here
+            # cannot deadlock: there is no future.result() waiting on a loop
+            # that this thread is blocking.
+            while self._thread.is_alive():
+                self._thread.join(0.05)
             self._thread = None
 
     def _poll(self) -> None:
@@ -264,14 +311,38 @@ class WatchScreen(ModalScreen):
                 got = bridge.client.midi_in.get_message()
             finally:
                 io_lock.release()
+            if self._stopping.is_set():
+                continue
             if got is None:
                 time.sleep(0.01)
                 continue
             data, _delta = got
             line = describe(data, "in")
-            self._app.call_from_thread(self._append, line)
+            if self._stopping.is_set():
+                continue
+            # Thread-safe append only; the UI thread drains `self._pending`.
+            # Stamped here so the timestamp matches the arrival, as before.
+            self._pending.append(f"[{time.strftime('%H:%M:%S')}] {line}")
+            # Keep the cross-thread buffer bounded on its own so a UI thread
+            # that is slow to drain cannot grow it without limit.
+            while len(self._pending) > 200:
+                self._pending.popleft()
+
+    def _drain(self) -> None:
+        # Runs on the UI thread (timer). Merge whatever the poll thread has
+        # buffered into the displayed list, keeping the 200-line bound.
+        if self._stopping.is_set():
+            return
+        if not self._pending:
+            return
+        self._lines.extend(self._pending)
+        self._pending.clear()
+        self._lines = self._lines[-200:]
+        self._log.update("\n".join(self._lines))
 
     def _append(self, line: str) -> None:
+        # Retained for compatibility with callers/tests that drive a single
+        # line; stamps and bounds exactly as before.
         self._lines.append(f"[{time.strftime('%H:%M:%S')}] {line}")
         self._lines = self._lines[-200:]  # bounded -- this is a monitor, not a log file
         self._log.update("\n".join(self._lines))
@@ -307,6 +378,12 @@ class MonitorTuiApp(App):
         self._obj_type = ObjectType.Program
         self._bank = 2
         self._selected_idno: Optional[int] = None
+        #: Which (type, idno) the field pane currently displays. A field read
+        #: is one DUMP per field and takes several seconds for a Program, so the
+        #: selection can change underneath it; this is what lets a stale result
+        #: be recognised and discarded instead of repainting the pane with the
+        #: wrong type's rows (or raising KeyError).
+        self._fields_key: Optional[tuple] = None
         self.last_status = ""
 
     def compose(self) -> ComposeResult:
@@ -373,12 +450,23 @@ class MonitorTuiApp(App):
 
     def device_op(self, thunk: Callable, on_result: Callable) -> None:
         """Run `thunk(bridge)` off the UI thread; `on_result(value, error)`
-        always runs back on it."""
-        self._worker.submit(thunk, lambda r, e: self.call_from_thread(on_result, r, e))
+        always runs back on it, delivered by a posted `DeviceResult` message
+        rather than `call_from_thread` so shutdown can never deadlock."""
+        self._worker.submit(thunk, lambda r, e: self.post_message(DeviceResult(on_result, r, e)))
+
+    def on_device_result(self, message: DeviceResult) -> None:
+        # Delivered on the UI thread by the pump, so the wrapped callback
+        # (PatchScreen._done, _objects_loaded, _fields_loaded, ...) runs in
+        # the same context call_from_thread used to provide -- just without
+        # blocking the device thread on the loop.
+        message.callback(message.result, message.error)
 
     def notify_status(self, text: str) -> None:
         self.last_status = text
-        self.query_one("#status", Static).update(text)
+        # During teardown the status widget may already be gone; the
+        # in-memory `last_status` is still updated for tests and callers.
+        with contextlib.suppress(NoMatches):
+            self.query_one("#status", Static).update(text)
 
     # -- object list ----------------------------------------------------
 
@@ -395,7 +483,11 @@ class MonitorTuiApp(App):
             self.notify_status(f"list failed: {error}")
             return
         found, done = result
-        table = self.query_one("#objects", DataTable)
+        try:
+            table = self.query_one("#objects", DataTable)
+        except NoMatches:
+            # Teardown can race a posted result; there is no pane to paint.
+            return
         table.clear()
         for info in found:
             table.add_row(
@@ -418,23 +510,33 @@ class MonitorTuiApp(App):
     def refresh_fields(self) -> None:
         if self._selected_idno is None:
             return
+        # Capture the selection NOW: a field read is one DUMP per field and takes
+        # several seconds for a Program, and the user can change the type or pick
+        # another object while it is in flight. Everything below -- the registry
+        # filter, every bridge call, and the callback -- uses these locals, never
+        # self._obj_type / self._selected_idno again.
+        obj_type = self._obj_type
         idno = self._selected_idno
         relevant = [
             (offset, field)
-            for (obj_type, offset), field in k2kfields.KNOWN_FIELDS.items()
-            if obj_type == self._obj_type
+            for (ot, offset), field in k2kfields.KNOWN_FIELDS.items()
+            if ot == obj_type
         ]
+        # Remember which (type, idno) this pane is about to show, including the
+        # no-known-fields case, so a later patch can tell whether the pane on
+        # screen still matches the current selection.
+        self._fields_key = (obj_type, idno)
         if not relevant:
             table = self.query_one("#fields", DataTable)
             table.clear()
-            self.notify_status(f"no known fields for {self._obj_type.name} objects")
+            self.notify_status(f"no known fields for {obj_type.name} objects")
             return
 
         def op(bridge):
             out = {}
             for offset, field in relevant:
                 out[offset] = (
-                    bridge.read_object_bytes(self._obj_type, idno, offset, field.size),
+                    bridge.read_object_bytes(obj_type, idno, offset, field.size),
                     None,
                 )
                 if field.gate is not None:
@@ -444,27 +546,45 @@ class MonitorTuiApp(App):
                     # hand -- the whole point is that an unchecked decode
                     # here looks exactly like a verified one.
                     gate_off = field.gate[0]
-                    gate = bridge.read_object_bytes(self._obj_type, idno, gate_off, 1)
+                    gate = bridge.read_object_bytes(obj_type, idno, gate_off, 1)
                     out[offset] = (out[offset][0], gate[0])
             return out
 
-        self.device_op(op, self._fields_loaded)
+        self.device_op(op, lambda r, e: self._fields_loaded(r, e, obj_type, idno))
 
-    def _fields_loaded(self, result, error) -> None:
+    def _fields_loaded(self, result, error, obj_type, idno) -> None:
+        # Discard a read that no longer matches the current selection: the type
+        # or the object changed while this DUMP (one round trip per field) was
+        # in flight. Repainting with it would index KNOWN_FIELDS under the new
+        # type and raise KeyError, or show the old object's bytes under the new
+        # one.
+        if (obj_type, idno) != (self._obj_type, self._selected_idno):
+            return
         if error is not None:
             self.notify_status(f"read failed: {error}")
             return
-        table = self.query_one("#fields", DataTable)
+        try:
+            table = self.query_one("#fields", DataTable)
+        except NoMatches:
+            # Teardown can race a posted result; there is no pane to paint.
+            return
         table.clear()
         for offset, (raw, gate_byte) in sorted(result.items()):
-            field = k2kfields.KNOWN_FIELDS[(self._obj_type, offset)]
-            decoded = k2kfields.describe_field(self._obj_type, offset, raw, gate_byte)
+            field = k2kfields.KNOWN_FIELDS[(obj_type, offset)]
+            decoded = k2kfields.describe_field(obj_type, offset, raw, gate_byte)
             table.add_row(str(offset), field.name, decoded, key=str(offset))
-        self.notify_status(f"object {self._selected_idno}: {len(result)} known field(s)")
+        self.notify_status(f"object {idno}: {len(result)} known field(s)")
 
     # -- patch ------------------------------------------------------------
 
     def action_patch_selected(self) -> None:
+        # The field pane on screen must still describe the current selection:
+        # a field read is slow enough that the type (or object) may have changed
+        # since it was painted. Patching from a stale pane would write the
+        # current object at an offset that meant something else for the old type.
+        if self._fields_key != (self._obj_type, self._selected_idno):
+            self.notify_status("refresh the field list first")
+            return
         fields_table = self.query_one("#fields", DataTable)
         if fields_table.cursor_row is None or self._selected_idno is None:
             self.notify_status("select an object and a field first")

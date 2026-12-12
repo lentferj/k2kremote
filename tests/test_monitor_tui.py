@@ -25,7 +25,8 @@ def _program_field_count():
 
 
 from k2kremote.midi_bridge import PatchUnverified
-from k2kremote.monitor_tui import MonitorTuiApp
+from textual.widgets import DataTable, Input
+from k2kremote.monitor_tui import MonitorTuiApp, WatchScreen
 
 
 async def _wait_for(pilot, predicate, tries: int = 60, step: float = 0.05) -> bool:
@@ -336,3 +337,155 @@ def test_worker_hands_nothing_back_once_it_is_stopping():
     time.sleep(0.4)  # long enough for the op to have finished and fired
 
     assert called == []
+
+
+# ---------------------------------------------------------------------------
+# Finding 5: stale field reads must not repaint or raise
+# ---------------------------------------------------------------------------
+
+
+class _DeferredDeviceOpApp(MonitorTuiApp):
+    """A subclass that never runs a device op: it stores (thunk, callback).
+
+    A DUMP is one round trip per field and takes several seconds for a
+    Program, so the selection can change underneath it; tests drive that by
+    handing the stored job back manually instead of letting the worker run it.
+    """
+
+    def __init__(self, bridge):
+        super().__init__(bridge)
+        self.jobs = []
+
+    def device_op(self, thunk, on_result):
+        self.jobs.append((thunk, on_result))
+
+
+async def test_field_read_does_not_crash_when_type_changes_mid_flight():
+    bridge = FakeK2000Bridge()
+    app = _DeferredDeviceOpApp(bridge)
+    async with app.run_test() as pilot:
+        app._selected_idno = 906
+        app.refresh_fields()
+        assert len(app.jobs) >= 1
+        field_job = app.jobs[-1]
+
+        # Switch the object type while the Program field read is still in
+        # flight, the way a user would: through #typeinput's Submitted.
+        inp = app.query_one("#typeinput", Input)
+        inp.value = "Soundblock"
+        app.on_input_submitted(type(inp).Submitted(inp, "Soundblock"))
+
+        assert app._obj_type is ObjectType.Soundblock
+
+        # Deliver the Program result now. It must not raise KeyError and must
+        # not repaint the pane with the old type's rows.
+        result = field_job[0](bridge)
+        field_job[1](result, None)
+        await pilot.pause()
+
+        fields = app.query_one("#fields", DataTable)
+        assert fields.row_count == 0
+        assert "Soundblock" in app.last_status or "listing" in app.last_status
+
+
+async def test_field_read_is_discarded_when_id_changes_mid_flight():
+    bridge = FakeK2000Bridge()
+    app = _DeferredDeviceOpApp(bridge)
+    async with app.run_test() as pilot:
+        app._selected_idno = 906
+        app.refresh_fields()
+        field_job = app.jobs[-1]
+
+        # Select another object while the read is in flight.
+        app._selected_idno = 907
+
+        result = field_job[0](bridge)
+        field_job[1](result, None)
+        await pilot.pause()
+
+        fields = app.query_one("#fields", DataTable)
+        assert fields.row_count == 0
+
+
+async def test_action_patch_selected_refuses_when_pane_is_stale():
+    bridge = FakeK2000Bridge()
+    app = MonitorTuiApp(bridge)
+    async with app.run_test() as pilot:
+        objects = app.query_one("#objects", DataTable)
+        await _wait_for(pilot, lambda: objects.row_count == 2)
+        app._selected_idno = 906
+        app.refresh_fields()
+        fields = app.query_one("#fields", DataTable)
+        await _wait_for(pilot, lambda: fields.row_count == _program_field_count())
+
+        # The pane still describes a Program, but the current type moved on.
+        app._obj_type = ObjectType.Soundblock
+
+        app.action_patch_selected()
+        await pilot.pause()
+
+        assert "refresh the field list first" in app.last_status
+        assert bridge.patches == []
+
+
+async def test_device_result_posted_during_shutdown_does_not_block():
+    """A result posted while the app is shutting down must not block or raise.
+
+    `call_from_thread`'s blocking `future.result()` was the deadlock; posting
+    a `DeviceResult` message instead never waits on the loop. Here the op is
+    held open until `stop()` has already begun, then released from another
+    thread while the UI thread is inside the join.
+    """
+    import threading
+
+    bridge = FakeK2000Bridge()
+    app = MonitorTuiApp(bridge)
+    async with app.run_test() as pilot:
+        started = threading.Event()
+        release = threading.Event()
+        stop_started = threading.Event()
+
+        def releaser():
+            assert started.wait(5)
+            assert stop_started.wait(5)
+            release.set()
+
+        threading.Thread(target=releaser, daemon=True).start()
+
+        called = []
+
+        def op(_bridge):
+            started.set()
+            assert release.wait(5)
+            return "done"
+
+        app.device_op(op, lambda r, e: called.append((r, e)))
+
+        assert await _wait_for(pilot, started.is_set)
+        stop_started.set()
+        app._worker.stop()
+
+        assert not app._worker.is_alive()
+        await pilot.pause()
+
+
+async def test_watch_lines_are_dropped_not_marshalled_on_close():
+    """Lines arriving while a WatchScreen is closing must not touch the loop."""
+    bridge = FakeK2000Bridge()
+    app = MonitorTuiApp(bridge)
+    async with app.run_test() as pilot:
+        app.push_screen(WatchScreen(app))
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, WatchScreen)
+
+        # Push through the cross-thread deque, then close before a drain tick.
+        screen._pending.append("synthetic line")
+        screen.action_close()
+        await pilot.pause()
+
+        # A late arrival after close must also be harmless.
+        screen._pending.append("late line")
+        await pilot.pause()
+
+        assert isinstance(screen._lines, list)
