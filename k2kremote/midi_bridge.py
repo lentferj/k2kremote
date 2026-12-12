@@ -888,13 +888,16 @@ class MidiBridge:
         hundreds digit of the program id -- ``bank = idno // 100``,
         ``PC = idno % 100``. A bare PC stays on the *current* bank (measured:
         ``PC 0`` selected ``100 Cheeze``), so both bank-select messages must go
-        out before the PC. Verified on the K2000R; the evidence is recorded in
-        ``docs/RESOLUTION_NOTES.md`` §77.
+        out before the PC.
 
         ``channel`` is 0-based on the wire. The K2000 does not acknowledge a
         PC, so there is nothing to wait for. These are ordinary MIDI messages
         (not SysEx), sent through the same ``ThrottledOut`` as :meth:`panic`,
         which passes them through without the SysEx gap.
+
+        The evidence is the "Bank select: the K2000 obeys BOTH CC0 and CC32"
+        paragraph in ``docs/RESOLUTION_NOTES.md`` §77 (where the device settled
+        two contradictory notes in one round).
         """
         if not 0 <= idno <= 999:
             raise ValueError(f"idno must be 0-999, got {idno!r}")
