@@ -47,9 +47,15 @@ class Harness(WorkerDelivery, App):
         self.channel = channel
         self.resumed = 0
         self.paused_for = []
+        #: Set to a reason to make the host refuse the wire, as the real app
+        #: does for a user-held pause or a confirm screen.
+        self.refusal = None
 
     def compose(self) -> ComposeResult:
         yield Static("", id="titlebar")
+
+    def browser_wire_refusal(self):
+        return self.refusal
 
     def master_apply(self, summary, thunk, on_result):
         self.paused_for.append(summary)
@@ -467,9 +473,78 @@ async def test_tally_does_not_overwrite_a_selection_message():
         screen.action_select()
         await pilot.pause()
         await pilot.pause()
-        selected = str(screen._status.content)
+        selected = screen._status_text
         assert selected.startswith("selected 100")
 
         screen._filter_input.value = "zzz"
         await pilot.pause()
-        assert str(screen._status.content) == selected
+        assert screen._status_text == selected
+
+
+# --- 12. the host's pause / danger guard ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_census_stops_at_the_first_bank_when_the_host_refuses():
+    """A pause that appears before the first DIRBANK must stop the sweep.
+
+    ``device_op`` runs even while the mirror is paused, so the screen has to
+    ask the host rather than assume the state it was pushed in still holds.
+    """
+    bridge = FakeBridge()
+    app = Harness(bridge=bridge)
+    app.refusal = "the mirror is paused"
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        await pilot.pause()
+        await pilot.pause()
+
+    assert bridge.list_calls == []
+    assert "stopped at bank 1/10" in screen._status_text
+    assert "the mirror is paused" in screen._status_text
+
+
+@pytest.mark.asyncio
+async def test_relist_refuses_while_the_host_holds_the_wire():
+    bridge = FakeBridge()
+    app = Harness(bridge=bridge)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        before = len(bridge.list_calls)
+        app.refusal = "a confirmation screen is up"
+        screen.action_refresh()
+        await pilot.pause()
+        assert len(bridge.list_calls) == before
+        assert "cannot re-list" in screen._status_text
+        assert not screen._is_closed
+
+
+@pytest.mark.asyncio
+async def test_selection_refuses_while_the_host_holds_the_wire():
+    rom = Info(ObjectType.Program, 100, 512, False, "Alpha          ")
+    bridge = FakeBridge(banks={1: [rom]})
+    app = Harness(bridge=bridge)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        screen._table.move_cursor(row=0, animate=False)
+        app.refusal = "the mirror is paused"
+        screen.action_select()
+        await pilot.pause()
+        assert bridge.select_calls == []
+        assert "cannot select" in screen._status_text
+        assert screen.is_mounted
+
+
+@pytest.mark.asyncio
+async def test_p_does_not_resume_the_mirror_under_the_browser():
+    """`p` must not restart the heartbeat next to the census/PC traffic."""
+    app = Harness(bridge=FakeBridge())
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        await pilot.press("p")
+        await pilot.pause()
+        assert screen.is_mounted
+        assert "stays paused" in screen._status_text

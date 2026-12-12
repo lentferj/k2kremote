@@ -2427,6 +2427,31 @@ class K2KRemoteApp(WorkerDelivery, App):
             return
         self.push_screen(MacroScreen(self._worker))
 
+    def browser_wire_refusal(self) -> Optional[str]:
+        """Why the program browser may not send now, or ``None`` when it may.
+
+        ``device_op`` runs even while the mirror is paused, so a pause the user
+        is holding is the one guarantee that nothing else goes on the wire --
+        the README tells people to press ``p`` themselves before a delete or
+        save because the automatic guards are best-effort. Opening the browser
+        in that state queued a DIRBANK into a SCSI operation the user had
+        stopped the mirror for, and into a manual pause that only means "send
+        nothing". Both are refused here, as is a destructive confirm screen.
+
+        Asked again before a re-list, a selection and each bank of the census:
+        the browser keeps the mirror paused while it is open, so the panel is
+        not read and ``danger`` cannot change under it.
+        """
+        if self._worker is None:
+            return "needs a connected device"
+        if self._worker.danger:
+            return "a confirmation screen is up; finish or leave it first"
+        if self._user_held_pause:
+            if self._pause_reason == "disk op":
+                return "the mirror is paused for a disk operation; press p when it has finished"
+            return "the mirror is paused; press p to resume before browsing"
+        return None
+
     def action_program_browser(self) -> None:
         """Open the live program browser — a read-only census plus PC selection.
 
@@ -2434,24 +2459,13 @@ class K2KRemoteApp(WorkerDelivery, App):
         are not persisted, so nothing here is saved anywhere. Selecting a
         program stays open by design, so another can be auditioned at once.
 
-        Refused in the two states where device traffic is the documented way to
-        lock the instrument up. ``device_op`` runs even while paused, so
-        opening the browser would otherwise send DIRBANK into a SCSI operation
-        the user paused for, or into a destructive confirm screen.
+        Refused in every state where device traffic is the documented way to
+        lock the instrument up, including a pause the *user* is holding (see
+        :meth:`browser_wire_refusal`).
         """
-        if self._worker is None:
-            self._set_status(" program browser needs a connected device")
-            return
-        if self._worker.danger:
-            self._set_status(
-                " program browser: a confirmation screen is up; finish or leave it first"
-            )
-            return
-        if self._user_held_pause and self._pause_reason == "disk op":
-            self._set_status(
-                " program browser: the mirror is paused for a disk operation; "
-                "press p when it has finished"
-            )
+        refusal = self.browser_wire_refusal()
+        if refusal is not None:
+            self._set_status(f" program browser: {refusal}")
             return
         self.push_screen(ProgramBrowserScreen(self, self.channel))
 

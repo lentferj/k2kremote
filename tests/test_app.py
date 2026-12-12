@@ -1977,7 +1977,7 @@ async def test_action_program_browser_no_worker():
         await pilot.pause()
         app.action_program_browser()
         await pilot.pause()
-        assert "program browser needs a connected device" in app.last_status
+        assert "needs a connected device" in app.last_status
         assert not isinstance(app.screen, ProgramBrowserScreen)
 
 
@@ -2023,6 +2023,7 @@ async def test_action_program_browser_with_worker_pushes_screen():
 @pytest.mark.asyncio
 async def test_program_browser_pause_semantics():
     from k2kremote.app import K2KRemoteApp
+    from k2kremote.program_browser import ProgramBrowserScreen
 
     class StubWorker:
         def __init__(self):
@@ -2062,18 +2063,26 @@ async def test_program_browser_pause_semantics():
         assert worker.paused is False
         assert worker.forced >= 1
 
-    # a pre-existing manual pause survives closing
+    # a pre-existing manual pause refuses the browser outright: `device_op`
+    # ignores the pause, so opening would send DIRBANK into a pause the user
+    # asked for precisely so that nothing goes on the wire
     app2 = K2KRemoteApp(demo=True, channel=0)
     worker2 = StubWorker()
     app2._worker = worker2
     app2._user_held_pause = True
+    app2._pause_reason = "manual"
     async with app2.run_test() as pilot:
         await pilot.pause()
         app2.action_program_browser()
         await pilot.pause()
-        assert worker2.paused is True
-        await pilot.press("escape")
+        assert not isinstance(app2.screen, ProgramBrowserScreen)
+        assert "press p" in app2.last_status
+        # lifting it makes the browser reachable, with the mirror still paused
+        app2._user_held_pause = False
+        app2._pause_reason = "manual"
+        app2.action_program_browser()
         await pilot.pause()
+        assert isinstance(app2.screen, ProgramBrowserScreen)
         assert worker2.paused is True
 
 

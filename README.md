@@ -849,12 +849,19 @@ data is read.
 | Key | Action |
 |---|---|
 | `Enter` | Select the highlighted program — the browser **stays open**, so the next one can be auditioned immediately |
-| `Esc` | Close; resume the mirror and refresh it (a manual `p` pause is kept) |
+| `Esc` | Close; resume the mirror and refresh it |
 | `/` | Filter by name, ID or PC |
 | `Esc` in the filter | Clear the filter and return to the table |
 | `r` | Re-list the programs |
 | `s` | Cycle sort: bank/ID → name → RAM/ROM |
+| `p` | Nothing here: the mirror stays paused until the browser closes |
 | `↑` `↓`, `PgUp` `PgDn` | Move through the list |
+
+The browser **refuses to open while the mirror is paused** — a `p` of your own or
+the automatic heavy-disk-op pause — and while a destructive confirmation screen
+is up. `Ctrl+b` says which; resume with `p` first. Those are the states in which
+nothing else may go on the wire, and the census (`DIRBANK`) would otherwise go
+there anyway because a device op runs even while paused.
 
 Selection is Bank Select followed by Program Change, with the bank taken from
 the hundreds digit of the program id:

@@ -124,6 +124,11 @@ class ProgramBrowserScreen(ModalScreen):
         ("/", "focus_filter", "Filter"),
         ("r", "refresh", "Re-list programs"),
         ("s", "cycle_sort", "Cycle sort"),
+        # Shadows the app's pause binding while this screen is up: resuming the
+        # mirror here would put a heartbeat back on the wire next to the
+        # census/PC traffic, which is the race the borrowed pause exists to
+        # prevent. Esc is the way out, and it resumes.
+        ("p", "hold_pause", "Mirror stays paused"),
     ]
 
     DEFAULT_CSS = """
@@ -267,6 +272,10 @@ class ProgramBrowserScreen(ModalScreen):
         """``r`` — re-run the census, preserving the highlighted program."""
         if self._is_closed:
             return
+        refusal = self._wire_refusal()
+        if refusal is not None:
+            self._set_status(f"cannot re-list: {refusal}")
+            return
         current = self._highlighted_info()
         self._start_census(current.idno if current is not None else None)
 
@@ -283,6 +292,14 @@ class ProgramBrowserScreen(ModalScreen):
             return
         if self._filter_input.has_focus:
             self._table.focus()
+            return
+        # The host's pause/danger state can change while the browser is open
+        # (a `p` press, a confirm screen reached before it opened), and the
+        # mirror is not polled here, so ask again rather than trusting the
+        # state the screen was opened in.
+        refusal = self._wire_refusal()
+        if refusal is not None:
+            self._set_status(f"cannot select: {refusal}")
             return
         info = self._highlighted_info()
         if info is None:
@@ -307,6 +324,19 @@ class ProgramBrowserScreen(ModalScreen):
             )
 
         self._host_app.master_apply("program browser", thunk, on_result)
+
+    def action_hold_pause(self) -> None:
+        """``p`` — refused while the browser holds the wire.
+
+        Resuming the mirror here would restart the heartbeat next to the
+        census and PC traffic -- exactly the race the borrowed pause exists to
+        prevent -- and it would also mean a user's "send nothing" pause no
+        longer holds. Escape closes and resumes, which is the documented way
+        back.
+        """
+        if self._is_closed:
+            return
+        self._set_status("the mirror stays paused while this browser is open; esc resumes it")
 
     def action_close(self) -> None:
         """``esc`` — clear the filter if it has focus, else close for real.
@@ -365,6 +395,16 @@ class ProgramBrowserScreen(ModalScreen):
             and (self.is_mounted or self._mounting)
         )
 
+    def _wire_refusal(self) -> str | None:
+        """Ask the host whether the wire may be used now (``None`` = yes).
+
+        The host owns the pause and danger bookkeeping; the census and a
+        selection must not be queued when it says no. A stand-in host in a
+        test may not expose the hook, and then there is nothing to consult.
+        """
+        check = getattr(self._host_app, "browser_wire_refusal", None)
+        return None if check is None else check()
+
     def _start_census(self, preserve_idno: int | None = None) -> None:
         """Reset the result set and queue bank 0 of a fresh chained census."""
         self._generation += 1
@@ -385,6 +425,16 @@ class ProgramBrowserScreen(ModalScreen):
         time and lets progress show bank by bank.
         """
         if not self._is_current(generation):
+            return
+        refusal = self._wire_refusal()
+        if refusal is not None:
+            # A pause (or confirm screen) appeared mid-sweep. Stop chaining
+            # instead of sending the remaining banks: rows already gathered
+            # stay on screen, and the note says why the census is short.
+            self._notes.append(f"census stopped: {refusal}")
+            self._set_status(
+                self._with_notes(f"program listing stopped at bank {bank + 1}/{_BANK_COUNT}")
+            )
             return
         progress = f"listing programs: bank {bank + 1}/{_BANK_COUNT} …"
         self._set_status(self._with_notes(progress))
