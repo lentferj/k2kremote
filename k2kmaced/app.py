@@ -242,11 +242,18 @@ class MacroEditor:
         catalogue: Optional[Sequence[str]] = None,
         image_path: Optional[str] = None,
         member: Optional[str] = None,
+        present: Optional[set] = None,
     ):
         self.pram = pram
         self.table: MacroTable = pram.macro_table()
         self.source = source
         self.missing = missing or set()
+        #: Every file path on the image, upper-cased. When set, rows() computes
+        #: MISSING from this set on every render so a repointed or added entry
+        #: is flagged immediately — no rescan, this is the file list read at
+        #: open time. When None, fall back to the static `missing` set for
+        #: editors built without an image.
+        self.present = present
         #: Loadable files on the image the macro was checked against, for the
         #: file picker. Empty when no image was given.
         self.catalogue: List[str] = list(catalogue or ())
@@ -406,7 +413,14 @@ class MacroEditor:
         """One display row per entry, for the table widget."""
         out = []
         for i, entry in enumerate(self.table):
-            flag = "MISSING" if entry.full_path.upper() in self.missing else ""
+            name = entry.full_path.upper()
+            # Computed from the image's file set (read once at open time), not a
+            # frozen snapshot, so a repointed/added entry is flagged immediately.
+            if self.present is not None:
+                is_missing = name not in self.present
+            else:
+                is_missing = name in self.missing
+            flag = "MISSING" if is_missing else ""
             if not flag and entry.has_object_list:
                 flag = "Obj"
             out.append(
@@ -457,7 +471,7 @@ def build_editor(source: str, image: Optional[str] = None) -> MacroEditor:
     from_image, member = parse_source(source)
     if member is not None and not image:
         image = from_image
-    missing, catalogue = set(), []
+    present, missing, catalogue = None, set(), []
     if image:
         present, catalogue = scan_image(image)
         missing = {
@@ -470,6 +484,7 @@ def build_editor(source: str, image: Optional[str] = None) -> MacroEditor:
         catalogue=catalogue,
         image_path=from_image if member is not None else None,
         member=member,
+        present=present,
     )
 
 

@@ -770,3 +770,40 @@ async def test_opening_an_image_does_not_block_the_event_loop(img_editor, image)
             await pilot.pause()
             if not app.last_status.startswith("opening "):
                 break
+
+
+def test_repoint_to_absent_file_becomes_missing_and_back_clears(boot, image):
+    """MISSING is computed from the image's file set, not frozen at open time."""
+    editor = build_editor(str(boot), str(image))
+    # \\NULL.KRZ is present on the fixture image.
+    assert editor.rows()[0][5] == ""
+
+    editor.index = 0
+    editor.set_full_path("\\NOTHERE.KRZ")
+    flags = {row[2]: row[5] for row in editor.rows()}
+    assert flags["\\NOTHERE.KRZ"] == "MISSING"
+
+    editor.set_full_path("\\NULL.KRZ")
+    flags = {row[2]: row[5] for row in editor.rows()}
+    assert flags["\\NULL.KRZ"] == ""
+
+
+def test_added_entry_for_absent_path_is_flagged(boot, image):
+    editor = build_editor(str(boot), str(image))
+    editor.add()
+    editor.set_full_path("\\GHOST.KRZ")
+    row = editor.rows()[editor.index]
+    assert row[2] == "\\GHOST.KRZ"
+    assert row[5] == "MISSING"
+
+
+def test_editor_without_present_keeps_legacy_missing_behaviour(boot):
+    """Editors built without an image keep the static `missing` fallback."""
+    pram = PramFile.parse(boot.read_bytes())
+    editor = MacroEditor(pram, str(boot), missing={"\\NULL.KRZ"})
+    assert editor.rows()[0][5] == "MISSING"
+    # Repointing away from the stale missing name clears it under the legacy
+    # (static) model — this preserves the old constructor's behaviour.
+    editor.index = 0
+    editor.set_full_path("\\OTHER.KRZ")
+    assert editor.rows()[0][5] == ""
