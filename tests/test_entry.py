@@ -32,7 +32,7 @@ REQUIRED_BITS = (
     "error:",
     "vinsynlib",
     "pip install",
-    "vinsynlib>=0.4.4",
+    "vinsynlib>=0.6.0",
 )
 
 
@@ -114,7 +114,7 @@ def test_an_older_library_is_named_rather_than_ignored(
     monkeypatch.setattr(vinsynlib, "__version__", "0.0.9")
     problem = entry._diagnose("k2kmon")
     assert problem is not None
-    assert "0.4.4" in problem
+    assert "0.6.0" in problem
     assert "0.0.9" in problem
 
 
@@ -134,7 +134,7 @@ def test_a_library_without_the_version_helper_is_named_not_crashed(
     monkeypatch.delattr(vinsynlib, "is_compatible_version", raising=False)
     problem = entry._diagnose("k2kmon")
     assert problem is not None
-    assert "0.4.4" in problem
+    assert "0.6.0" in problem
 
 
 def test_a_current_library_passes(monkeypatch: Any) -> None:
