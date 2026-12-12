@@ -150,7 +150,9 @@ _FULL = "full"  # explicit: startup, Ctrl+r, resume, inbound PANEL
 _SETTLE_ORIGIN = "settle"  # the read scheduled after a press/wheel
 _HEARTBEAT_ORIGIN = "heartbeat"  # the idle cadence
 # Only these two may stop after the cheap text read when nothing changed; a
-# _FULL refresh always fetches both planes, because the user asked for it.
+# _FULL refresh fetches both planes, because the user asked for it — unless
+# that text read reveals a destructive screen, in which case even a _FULL
+# refresh stops after the text plane (see _do_refresh).
 _CHEAP_ORIGINS = (_SETTLE_ORIGIN, _HEARTBEAT_ORIGIN)
 
 # We gate **only on the final confirmation prompt** — the screen whose next
@@ -470,7 +472,10 @@ class RefreshWorker(threading.Thread):
         """Queue an immediate one-shot full refresh that runs even while paused.
 
         Use for a stale/garbled mirror or to peek after an operation. It does
-        not change the pause state.
+        not change the pause state. While a destructive screen is still up the
+        refresh reads the text plane only (no GETGRAPHICS -- see
+        :meth:`_do_refresh`); once the screen is safe again, that same text
+        read is what clears the danger hold and normal service resumes.
         """
         with self._cond:
             self._commands.append(("refresh", None))
@@ -582,8 +587,10 @@ class RefreshWorker(threading.Thread):
                         continue
                     # A refresh is due now. Which deadline fired decides how much
                     # we're willing to spend on it (see _do_refresh): an explicit
-                    # request always buys both planes, the settle and heartbeat
-                    # may stop at the cheap text read if nothing changed.
+                    # request buys both planes, the settle and heartbeat may stop
+                    # at the cheap text read if nothing changed -- and any refresh
+                    # stops after the text plane if that read reveals a
+                    # destructive screen.
                     now = monotonic()
                     if self._refresh_pending:
                         origin = _FULL
@@ -654,9 +661,11 @@ class RefreshWorker(threading.Thread):
         kind, payload = command
         if kind == "refresh":
             # One-shot full refresh — runs even while paused (it's an explicit,
-            # user-requested redraw), and schedules no follow-up settle. Always
-            # both planes: the user asked to see the screen, so "nothing
-            # changed" is not an acceptable answer here.
+            # user-requested redraw), and schedules no follow-up settle. Normally
+            # both planes: the user asked to see the screen, so "nothing changed"
+            # is not an acceptable answer here. The exception is a destructive
+            # screen still on display: _do_refresh stops after the text plane
+            # there, because a pixel read is the poll that can lock the unit.
             self._do_refresh(_FULL)
             return
         if kind == "lookup":
@@ -748,9 +757,24 @@ class RefreshWorker(threading.Thread):
         self._danger = is_destructive_screen(text_rows)
         self._busy = is_busy_screen(text_rows)
 
-        if self._text_only_stop(origin, text_rows, reverse):
+        if self._danger:
+            # This very read has just revealed a destructive commit/rewrite
+            # screen, so go no further: no GETGRAPHICS and no further device
+            # I/O in this pass. The confirm prompt is read *before* the user
+            # presses Yes, and a pixel read on that screen is the poll that
+            # locks the unit up while it rewrites its object table; the text
+            # plane alone is enough to show the warning. Deliberately no
+            # _note_success() -- that is reserved for a completed
+            # both-planes read.
+            if not self._stopping:
+                self._on_frame(
+                    Frame(pixels=self._last_pixels, text_rows=text_rows, reverse=reverse)
+                )
             return
-        if self._stopping:
+
+        # Cheap-stop first (it records this read), then the shutdown gate:
+        # no frame may be delivered once stopping.
+        if self._text_only_stop(origin, text_rows, reverse) or self._stopping:
             return
         self._on_frame(Frame(pixels=self._last_pixels, text_rows=text_rows, reverse=reverse))
 

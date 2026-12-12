@@ -491,7 +491,9 @@ def test_heartbeat_gated_off_on_destructive_screen():
         assert bridge.refreshed.wait(timeout=2.0)  # the one startup read
         time.sleep(0.4)  # several heartbeats would have fired if not gated
         assert worker.danger
-        assert bridge.kinds().count("graphics") == 1  # startup only; gated after
+        # Not even the startup read may buy pixels: that very read revealed the
+        # destructive screen, so it stops after the text plane.
+        assert bridge.kinds().count("graphics") == 0
     finally:
         worker.stop()
         worker.join(timeout=1.0)
@@ -551,13 +553,59 @@ def test_force_refresh_reads_while_auto_paused_but_request_refresh_does_not():
         worker.request_refresh()
         assert not bridge.refreshed.wait(timeout=0.3)
         assert bridge.kinds().count("graphics") == 0
-        # ...but Ctrl+r (force_refresh) still reads.
+        # ...but Ctrl+r (force_refresh) still reads the text plane. While the
+        # destructive screen is still up that read must issue no GETGRAPHICS:
+        # a pixel read on the confirm screen is the poll that can lock the
+        # unit up. Danger therefore stays set.
+        with bridge.lock:
+            bridge.calls.clear()
+        frames.clear()
+        bridge.refreshed.clear()
         worker.force_refresh()
         assert bridge.refreshed.wait(timeout=2.0)
-        assert "graphics" in bridge.kinds()
+        deadline = time.time() + 2.0
+        while not frames and time.time() < deadline:
+            time.sleep(0.01)
+        assert frames  # the text frame carrying the warning was delivered
+        assert "text" in bridge.kinds()
+        assert "graphics" not in bridge.kinds()
+        assert worker.danger
+        # Once the screen is safe again, Ctrl+r reads both planes and the
+        # danger hold clears.
+        bridge.screen_text = "\n".join([""] * 7 + ["A B C D E F"])
+        with bridge.lock:
+            bridge.calls.clear()
+        worker.force_refresh()
+        assert _wait_for(bridge, "graphics")
+        assert "text" in bridge.kinds()
+        assert not worker.danger
     finally:
         worker.stop()
         worker.join(timeout=1.0)
+
+
+def test_refresh_that_discovers_a_destructive_screen_stops_after_text():
+    """Regression: the read that reveals danger must not buy pixels in the same pass.
+
+    The confirm screen is read *before* the user presses Yes, and a
+    GETGRAPHICS on that screen is the poll that can lock the unit up while it
+    rewrites its object table. The text plane alone shows the warning.
+    """
+    from k2kremote.refresh import _FULL
+
+    bridge = FakeBridge()
+    bridge.screen_text = "Are you sure?\n" + "\n" * 5 + "Yes      No"
+    frames = []
+    worker = _worker(bridge, frames, heartbeat=100.0, mirror_panel=False)
+    # Synchronous, without starting the thread: this one _FULL pass is the
+    # refresh that discovers the destructive screen.
+    worker._do_refresh(_FULL)
+    assert worker.danger is True
+    kinds = bridge.kinds()
+    assert "text" in kinds
+    assert "graphics" not in kinds
+    assert frames, "the text frame must still be delivered"
+    assert any("are you sure" in "\n".join(frame.text_rows).lower() for frame in frames)
 
 
 def test_manual_refresh_mode_skips_heartbeat_but_honours_events():
