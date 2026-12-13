@@ -8,15 +8,20 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _isolate_user_state(tmp_path, monkeypatch):
-    """Keep the suite out of the real ``$XDG_CACHE_HOME``.
+    """Keep the suite out of the real ``$XDG_CACHE_HOME`` and config tree.
 
     The app caches its window size on unmount, and every ``run_test()`` unmounts
     — so without this the suite quietly writes Textual's default 80x24 into the
     user's own cache and the next real launch inherits it. It was caught only
     because that junk value showed up in a live cache dir. Autouse, because any
     test that starts the app triggers it whether or not it cares about sizing.
+
+    ``XDG_CONFIG_HOME`` is isolated for the same reason: ``k2kmaced`` remembers
+    the last path it opened there, and the test suite must not overwrite the
+    path the user will find on the next real launch.
     """
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
 
 
 @pytest.fixture(autouse=True)

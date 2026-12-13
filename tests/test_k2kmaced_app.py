@@ -20,12 +20,16 @@ from k2kmaced.app import (
     MacroEditor,
     browse_rows,
     build_editor,
+    LetterJumpState,
     cycle,
     dir_of,
+    letter_jump_index,
     main,
     missing_files,
     parent_dir,
     path_tree,
+    remember_path,
+    remembered_path,
 )
 
 from test_k2image import build_image  # tests/ is on sys.path under pytest
@@ -309,7 +313,7 @@ async def test_app_edits_a_path_through_the_overlay(editor):
 
     app = K2kmacedApp(editor)
     async with app.run_test() as pilot:
-        await pilot.press("e")
+        await pilot.press("p")
         await pilot.pause()
         field = app.query_one("#pathentry", Input)
         assert field.display and field.value == "\\NULL.KRZ"
@@ -321,7 +325,8 @@ async def test_app_edits_a_path_through_the_overlay(editor):
 
 
 @pytest.mark.asyncio
-async def test_app_keeps_the_overlay_open_on_a_bad_path(editor):
+async def test_e_is_still_accepted_as_the_old_path_key(editor):
+    """`p` is the advertised key now, but `e` must not stop working."""
     from textual.widgets import Input
 
     from k2kmaced.app import K2kmacedApp
@@ -329,6 +334,19 @@ async def test_app_keeps_the_overlay_open_on_a_bad_path(editor):
     app = K2kmacedApp(editor)
     async with app.run_test() as pilot:
         await pilot.press("e")
+        await pilot.pause()
+        assert app.query_one("#pathentry", Input).display
+
+
+@pytest.mark.asyncio
+async def test_app_keeps_the_overlay_open_on_a_bad_path(editor):
+    from textual.widgets import Input
+
+    from k2kmaced.app import K2kmacedApp
+
+    app = K2kmacedApp(editor)
+    async with app.run_test() as pilot:
+        await pilot.press("p")
         await pilot.pause()
         field = app.query_one("#pathentry", Input)
         field.value = "\\ANALOG\\"  # no file name
@@ -347,7 +365,7 @@ async def test_app_escape_cancels_the_path_overlay(editor):
 
     app = K2kmacedApp(editor)
     async with app.run_test() as pilot:
-        await pilot.press("e")
+        await pilot.press("p")
         await pilot.pause()
         app.query_one("#pathentry", Input).value = "\\NOPE.KRZ"
         await pilot.press("escape")
@@ -355,6 +373,39 @@ async def test_app_escape_cancels_the_path_overlay(editor):
         assert not app.query_one("#pathentry", Input).display
         assert editor.table[0].filename == "NULL.KRZ"
         assert not editor.dirty
+
+
+@pytest.mark.asyncio
+async def test_path_overlay_is_not_hidden_under_the_legend(editor):
+    """A docked overlay was laid over the legend, leaving only its top border.
+
+    The field could be focused and typed into, but not read: the legend sat on
+    top of its input row and bottom border. The overlays live in the normal
+    vertical flow now, so the table yields rows and the whole three-row box is
+    visible above the legend.
+    """
+    from textual.widgets import Input, Static
+
+    from k2kmaced.app import K2kmacedApp
+
+    app = K2kmacedApp(editor)
+    async with app.run_test(size=(112, 22)) as pilot:
+        await pilot.press("p")
+        await pilot.pause()
+        field = app.query_one("#pathentry", Input)
+        legend = app.query_one("#legend", Static)
+        assert field.display
+        assert field.region.height == 3
+        assert field.content_region.height == 1
+        assert not field.region.overlaps(legend.region)
+
+        await pilot.press("escape")
+        await pilot.press("o")
+        await pilot.pause()
+        move = app.query_one("#moveentry", Input)
+        assert move.display
+        assert move.region.height == 3
+        assert not move.region.overlaps(legend.region)
 
 
 @pytest.mark.asyncio
@@ -369,7 +420,7 @@ async def test_app_adds_an_entry(editor):
         await pilot.pause()
         assert app.query_one(DataTable).row_count == 7
         assert editor.table[1].filename == "NEW.KRZ"
-        assert "press e" in app.last_status
+        assert "press p" in app.last_status
 
 
 @pytest.mark.asyncio
@@ -399,6 +450,23 @@ async def test_app_file_picker_repoints_the_entry(boot, image):
         await pilot.pause()
     assert editor.table[0].full_path == "\\BOOT.MAC"
     assert editor.dirty
+
+
+@pytest.mark.asyncio
+async def test_app_file_picker_jumps_to_a_letter(boot, image):
+    """`b` reaches BOOT.MAC without walking the directory one row at a time."""
+    from k2kmaced.app import K2kmacedApp
+
+    editor = build_editor(str(boot), str(image))
+    assert editor.table[0].full_path == "\\NULL.KRZ"
+    app = K2kmacedApp(editor)
+    async with app.run_test() as pilot:
+        await pilot.press("f")
+        await pilot.pause()
+        await pilot.press("b")
+        await pilot.press("enter")
+        await pilot.pause()
+    assert editor.table[0].full_path == "\\BOOT.MAC"
 
 
 @pytest.mark.asyncio
@@ -682,10 +750,296 @@ async def test_starting_with_nothing_open_is_survivable(capsys):
         assert isinstance(app.screen, OpenScreen), "should offer to open a file"
         await pilot.press("escape")  # dismiss it, then poke
         await pilot.pause()
-        for key in ("b", "m", "d", "a", "o", "delete", "ctrl+s", "w", "i", "e", "f"):
+        for key in (
+            "b",
+            "m",
+            "d",
+            "a",
+            "o",
+            "delete",
+            "ctrl+s",
+            "w",
+            "i",
+            "p",
+            "e",
+            "f",
+        ):
             await pilot.press(key)
             await pilot.pause()
         assert "nothing open" in app.last_status
+
+
+# --- the pickers: letters jump, the last path is remembered ------------------
+
+
+def test_letter_jump_is_case_insensitive_and_cycles():
+    labels = ["..", "Alpha/", "delta/", "Drum/", "sierra/"]
+    assert letter_jump_index(labels, None, "d") == 2
+    assert letter_jump_index(labels, 2, "d", previous_character="d") == 3
+    # wraps, same letter (case-insensitively)
+    assert letter_jump_index(labels, 3, "D", previous_character="d") == 2
+    assert letter_jump_index(labels, None, "a") == 1
+    assert letter_jump_index(labels, None, "q") is None
+    # The macro chooser lists full K2000 paths; their first real letter counts.
+    assert letter_jump_index([r"\DIR\FILE.MAC", r"\OTHER.MAC"], None, "d") == 0
+    # Not a letter: do not swallow arrows, digits or punctuation.
+    assert letter_jump_index(labels, None, "1") is None
+    assert letter_jump_index(labels, None, "↑") is None
+
+
+def test_letter_jump_new_letter_searches_from_the_first_match():
+    """Switching letters reaches the first match, not the next one after it.
+
+    Sierra/ (index 2) is highlighted; a first "d" must find Delta/ (index 1)
+    at the top of the matches. Searching after the highlight instead -- the
+    old behaviour -- lands on the later drums.img.
+    """
+    labels = ["..", "Delta/", "Sierra/", "drums.img"]
+    assert letter_jump_index(labels, 2, "d") == 1
+    assert letter_jump_index(labels, 2, "d", previous_character="s") == 1
+    # The stateful form a picker actually uses: "s" jumped, then "d" switches.
+    tracker = LetterJumpState()
+    assert tracker.index(labels, 0, "s") == 2
+    assert tracker.index(labels, 2, "d") == 1
+
+
+def test_letter_jump_repeated_same_letter_cycles_through_matches():
+    """Repeating a letter continues after the highlight instead of sticking."""
+    labels = ["..", "Delta/", "Sierra/", "drums.img"]
+    tracker = LetterJumpState()
+    current = tracker.index(labels, 2, "d")  # new letter: first match
+    assert current == 1  # Delta/
+    current = tracker.index(labels, current, "d")  # repeat: next match
+    assert current == 3  # drums.img, not stuck on Delta/
+    current = tracker.index(labels, current, "D")  # repeat wraps, any case
+    assert current == 1  # back to Delta/
+
+
+def test_letter_jump_repeat_after_arrowing_continues_after_the_cursor():
+    """A repeated letter after arrowing finds the next match after the cursor.
+
+    This is deliberate type-ahead behaviour: only a successful jump updates
+    the remembered letter, so arrowing between presses does not reset the
+    repeat. The second "d" therefore continues after the new cursor
+    position rather than searching again from the first match.
+    """
+    labels = ["..", "Delta/", "Sierra/", "drums.img", "dune.mac"]
+    tracker = LetterJumpState()
+    assert tracker.index(labels, 0, "d") == 1  # Delta/
+    # Arrowing onto drums.img, then pressing "d" again finds the next d.
+    assert tracker.index(labels, 3, "d") == 4  # dune.mac, not Delta/
+    # Arrowing onto Sierra/, then pressing "d" finds the next d after it.
+    assert tracker.index(labels, 2, "d") == 3  # drums.img
+
+
+@pytest.mark.asyncio
+async def test_open_screen_jumps_to_the_first_matching_letter(editor, tmp_path):
+    from k2kmaced.app import K2kmacedApp, OpenScreen
+
+    for name in ("Alpha", "delta", "Sierra"):
+        (tmp_path / name).mkdir()
+    app = K2kmacedApp(editor)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.push_screen(OpenScreen(str(tmp_path)))
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, OpenScreen)
+
+        def highlighted() -> str:
+            assert screen._list.highlighted is not None
+            return screen.rows[screen._list.highlighted][0]
+
+        await pilot.press("d")
+        await pilot.pause()
+        assert highlighted().startswith("delta")
+        await pilot.press("d")
+        await pilot.pause()
+        assert highlighted().startswith("delta")  # only one d; wraps to itself
+        await pilot.press("S")
+        await pilot.pause()
+        assert highlighted().startswith("Sierra")
+        await pilot.press("a")
+        await pilot.pause()
+        assert highlighted().startswith("Alpha")
+
+
+def test_the_last_path_round_trips_through_the_state_file(tmp_path):
+    target = tmp_path / "BOOT.MAC"
+    target.write_bytes(b"x")
+    remember_path(str(target))
+    assert remembered_path() == str(target)
+
+
+@pytest.mark.asyncio
+async def test_startup_browser_reopens_at_the_last_path(boot):
+    """Restarting lands on the macro opened last time, not in the cwd."""
+    from k2kmaced.app import K2kmacedApp, OpenScreen
+
+    remember_path(str(boot))
+    app = K2kmacedApp(None)
+    async with app.run_test(size=(100, 30)) as pilot:
+        screen = None
+        for _ in range(20):
+            await pilot.pause()
+            if isinstance(app.screen, OpenScreen):
+                screen = app.screen
+                break
+        assert screen is not None, "should offer to open a file"
+        assert screen.here == boot.parent.resolve()
+        assert screen.select == str(boot)
+        assert screen._list.highlighted is not None
+        label = screen.rows[screen._list.highlighted][0]
+        assert label.startswith(boot.name)
+
+
+@pytest.mark.asyncio
+async def test_open_screen_stale_nested_path_uses_nearest_existing_ancestor(editor, tmp_path):
+    """A remembered path several levels deep in a vanished tree must not
+    jump straight to the cwd: the nearest ancestor that still exists is
+    where the user left off, and is a far shorter walk from there."""
+    from k2kmaced.app import K2kmacedApp, OpenScreen
+
+    existing_ancestor = tmp_path / "existing"
+    existing_ancestor.mkdir()
+    stale = existing_ancestor / "gone" / "deep" / "BOOT.MAC"
+    app = K2kmacedApp(editor)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.push_screen(OpenScreen(str(stale)))
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, OpenScreen)
+        assert screen.here == existing_ancestor.resolve()
+
+
+@pytest.mark.asyncio
+async def test_open_screen_stale_path_with_only_root_existing_uses_root(editor, tmp_path):
+    """When the filesystem root is the only existing ancestor, use the root."""
+    from k2kmaced.app import K2kmacedApp, OpenScreen
+
+    root = Path(tmp_path.anchor)
+    stale = root / "k2kmaced-nonexistent-tree" / "deep" / "BOOT.MAC"
+    app = K2kmacedApp(editor)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.push_screen(OpenScreen(str(stale)))
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, OpenScreen)
+        assert screen.here == root.resolve()
+
+
+def test_open_screen_no_existing_ancestor_falls_back_to_cwd(monkeypatch):
+    """With no existing ancestor at all, fall back to the working directory.
+
+    This simulates a removed drive (e.g. ``E:\\``) whose root itself does
+    not exist, so no ancestor can be found by walking up.
+    """
+    from k2kmaced.app import OpenScreen
+
+    stale = Path("/k2kmaced-nonexistent-tree/deep/BOOT.MAC")
+    monkeypatch.setattr(Path, "is_dir", lambda self: False)
+    monkeypatch.setattr(Path, "is_file", lambda self: False)
+    screen = OpenScreen(str(stale))
+    monkeypatch.undo()
+    assert screen.here == Path.cwd().resolve()
+
+
+@pytest.mark.asyncio
+async def test_open_screen_highlights_remembered_file_through_a_symlink(editor, tmp_path):
+    """A remembered path via a symlinked directory must still highlight its file.
+
+    The browser directory is resolved, so its candidates are built under the
+    real directory; a remembered path spelled through the link must be
+    normalised the same way, or no row matches and ``..`` stays highlighted.
+    """
+    from k2kmaced.app import K2kmacedApp, OpenScreen
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "BOOT.MAC").write_bytes(b"x")
+    linked = tmp_path / "linked"
+    try:
+        linked.symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a symlink here: {exc}")
+
+    app = K2kmacedApp(editor)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.push_screen(OpenScreen(str(linked / "BOOT.MAC")))
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, OpenScreen)
+        assert screen._list.highlighted is not None
+        label = screen.rows[screen._list.highlighted][0]
+        assert label.startswith("BOOT.MAC")
+
+
+@pytest.mark.asyncio
+async def test_open_screen_only_realpaths_rows_in_start_directory(editor, tmp_path, monkeypatch):
+    """Outside the start directory no row can be the remembered file, so
+    showing another directory must not realpath every file row; returning
+    to the start directory must still highlight the remembered file."""
+    import os
+
+    from k2kmaced.app import K2kmacedApp, OpenScreen
+
+    start = tmp_path / "start"
+    start.mkdir()
+    (start / "BOOT.MAC").write_bytes(b"x")
+    other = tmp_path / "other"
+    other.mkdir()
+    for name in ("ALPHA.MAC", "BRAVO.MAC", "CHARLIE.MAC"):
+        (other / name).write_bytes(b"x")
+    # Resolve before patching: Path.resolve() itself uses realpath.
+    start_resolved = start.resolve()
+    other_resolved = other.resolve()
+
+    app = K2kmacedApp(editor)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.push_screen(OpenScreen(str(start / "BOOT.MAC")))
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, OpenScreen)
+
+        original_realpath = os.path.realpath
+        calls: list = []
+
+        def counting_wrapper(path, *args, **kwargs):
+            calls.append(path)
+            return original_realpath(path, *args, **kwargs)
+
+        monkeypatch.setattr("k2kmaced.app.os.path.realpath", counting_wrapper)
+        try:
+            screen.here = other_resolved
+            screen._show()
+            assert calls == []
+        finally:
+            monkeypatch.undo()
+
+        screen.here = start_resolved
+        screen._show()
+        assert screen._list.highlighted is not None
+        label = screen.rows[screen._list.highlighted][0]
+        assert label.startswith("BOOT.MAC")
+
+
+@pytest.mark.asyncio
+async def test_loading_a_macro_remembers_its_host_path(boot):
+    from k2kmaced.app import K2kmacedApp
+
+    app = K2kmacedApp(build_editor(str(FIXTURE)))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._load(str(boot))
+        for _ in range(200):
+            await pilot.pause()
+            if remembered_path() == str(boot):
+                break
+        assert remembered_path() == str(boot)
 
 
 # --- the key legend must not lose keys ---------------------------------------
@@ -720,6 +1074,7 @@ async def test_legend_shows_the_write_keys_even_in_a_narrow_window(editor):
         assert "w write gate" in legend
         assert "i install to image" in legend
         assert "ctrl+o open" in legend
+        assert "p path" in legend
 
 
 @pytest.mark.asyncio

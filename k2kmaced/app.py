@@ -39,7 +39,7 @@ the ``f`` browser gets its file list, and ``i`` can write back to where it came
 from. An entry whose file is not on that image is flagged ``MISSING`` — the
 failure a stale macro actually has ("Not Found" at boot, 13-44).
 
-Keys: ``ctrl+o`` open, ``b``/``B`` bank, ``m`` mode, ``d`` drive, ``e`` type a
+Keys: ``ctrl+o`` open, ``b``/``B`` bank, ``m`` mode, ``d`` drive, ``p`` type a
 path, ``f`` browse the image, ``o`` move an entry to a position, ``a`` add,
 ``ctrl+↑``/``ctrl+↓`` nudge, ``delete`` remove, ``ctrl+s`` write a new ``.MAC``,
 ``w`` arm the write gate, ``i`` install back into the image.
@@ -72,6 +72,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from pathlib import Path
 from typing import List, Optional, Sequence
 
 from rich.text import Text
@@ -112,6 +113,47 @@ DIR_UP = ".."
 #: state you can forget you left on, and the danger is doing something else for
 #: ten minutes and then pressing `i` out of muscle memory.
 _ARMED_STYLE = "blink bold red"
+
+
+def _state_path() -> Path:
+    """Where the path opened last time is remembered.
+
+    Under ``$XDG_CONFIG_HOME`` rather than beside the working directory: it is
+    a note about this user's last file, not part of the checkout, and the next
+    launch may well happen from a different directory. The file is disposable
+    -- deleting it costs one directory walk -- so every failure to read or
+    write it is swallowed. This mirrors ``k2kremote.app``'s window-size cache,
+    but a path is a preference rather than a transient window measurement, so
+    it belongs in the config tree rather than the cache tree.
+    """
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return Path(base) / "k2kmaced" / "last-path"
+
+
+def remembered_path() -> Optional[str]:
+    """The host path opened last time, or ``None`` if nothing was remembered."""
+    try:
+        text = _state_path().read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    return text or None
+
+
+def remember_path(path: str) -> None:
+    """Remember ``path`` for the next launch; never raise.
+
+    The path is stored absolute, so a launch from another working directory
+    still lands where the user left off. A stale path is not removed here:
+    :class:`OpenScreen` falls back to the nearest existing ancestor directory
+    (and to the working directory only if none exists) when the remembered file
+    has since been unplugged or deleted.
+    """
+    try:
+        target = _state_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(os.path.abspath(path) + "\n", encoding="utf-8")
+    except (OSError, UnicodeError):
+        pass
 
 
 def dir_of(full_path: str) -> str:
@@ -179,6 +221,99 @@ def browse_rows(tree: dict, directory: str) -> List[tuple]:
     return rows
 
 
+def letter_jump_index(
+    labels: Sequence[str],
+    current: Optional[int],
+    character: str,
+    previous_character: Optional[str] = None,
+) -> Optional[int]:
+    """Index of the first/next label starting with ``character``.
+
+    The search wraps. It starts after ``current`` only when this press repeats
+    the previous jump letter (``previous_character`` matches ``character``,
+    case-insensitively), so repeated presses cycle through every entry that
+    starts with it rather than sticking on the first one. Any other press --
+    a new letter, or no previous jump -- searches from the top of the list,
+    so switching letters always reaches the first match even when the current
+    highlight sits past it on a different letter. Matching is case-insensitive,
+    and a leading separator is ignored so the macro picker's
+    ``\\DIR\\FILE.MAC`` labels can be reached by their first real letter too.
+    ``None`` means there is no match and the key is not ours to consume.
+    """
+    if not labels or len(character) != 1 or not character.isalpha():
+        return None
+    wanted = character.casefold()
+    is_repeat = (
+        previous_character is not None
+        and len(previous_character) == 1
+        and previous_character.casefold() == wanted
+    )
+    start = current + 1 if (is_repeat and current is not None) else 0
+    for offset in range(len(labels)):
+        index = (start + offset) % len(labels)
+        if labels[index].lstrip("\\/").casefold().startswith(wanted):
+            return index
+    return None
+
+
+class LetterJumpState:
+    """The previous jump letter for one picker, so repeats can cycle.
+
+    Each picker screen owns one of these and passes it to
+    :func:`jump_to_letter`. The first press of a new letter searches from the
+    top of the list; a repeated press of the same letter continues after the
+    current highlight and wraps. Only a press that actually jumps updates the
+    remembered letter, so a letter with no match does not break a cycle in
+    progress. Reset it whenever the list is redrawn for a new directory.
+    """
+
+    def __init__(self) -> None:
+        self._previous: Optional[str] = None
+
+    @property
+    def previous(self) -> Optional[str]:
+        """The last letter that successfully jumped, case-folded, or None."""
+        return self._previous
+
+    def reset(self) -> None:
+        """Forget the previous letter; the next press searches from the top."""
+        self._previous = None
+
+    def index(self, labels: Sequence[str], current: Optional[int], character: str) -> Optional[int]:
+        """Like :func:`letter_jump_index`, remembering ``character`` on a hit."""
+        target = letter_jump_index(labels, current, character, previous_character=self._previous)
+        if target is not None:
+            self._previous = character.casefold()
+        return target
+
+
+def jump_to_letter(
+    options, labels: Sequence[str], event, state: Optional[LetterJumpState] = None
+) -> bool:
+    """Move an ``OptionList`` to a typed letter's first match; True if consumed.
+
+    Shared by every picker here, so ``d`` in the open dialog, the image's file
+    browser and the macro chooser all mean the same thing: jump to the first
+    entry whose name starts with d, cycling to the next on a repeated ``d``.
+    Callers pass their own :class:`LetterJumpState` so the repeat is detected;
+    without one every press is treated as a new letter. It deliberately only
+    consumes printable letters; arrows, enter, backspace and escape stay the
+    list's own business.
+    """
+    if not event.is_printable:
+        return False
+    character = event.character or ""
+    if state is not None:
+        target = state.index(labels, options.highlighted, character)
+    else:
+        target = letter_jump_index(labels, options.highlighted, character)
+    if target is None:
+        return False
+    options.highlighted = target
+    event.stop()
+    return True
+
+
 #: Every binding, as whole blocks. Textual's Footer shows as many as fit and
 #: silently drops the rest, which put `w` (write gate) and `i` (install) — the
 #: two keys that can change a disk image — off the end of the line where nobody
@@ -189,7 +324,7 @@ LEGEND_BLOCKS: tuple = (
     "b/B bank",
     "m mode",
     "d drive",
-    "e path",
+    "p path",
     "f browse",
     "o move to #",
     "a add",
@@ -555,6 +690,7 @@ else:
             wanted = dir_of(current) if current else "\\"
             self.directory = wanted if wanted in self._tree else "\\"
             self.rows: List[tuple] = []
+            self._letter_jump = LetterJumpState()
 
         def compose(self) -> ComposeResult:
             # The widgets are kept as attributes rather than looked up later with
@@ -575,11 +711,14 @@ else:
 
         def _show(self) -> None:
             """Redraw for :attr:`directory`, highlighting the current file."""
+            self._letter_jump.reset()
             self.rows = browse_rows(self._tree, self.directory)
             options = self._list
             options.clear_options()
             options.add_options([label for label, _, _ in self.rows])
-            self._where.update(f"{self.directory}   (enter opens · backspace up · esc cancels)")
+            self._where.update(
+                f"{self.directory}   (enter opens · backspace up · letters jump · esc cancels)"
+            )
             for i, (_, kind, target) in enumerate(self.rows):
                 if kind == "file" and target.upper() == self.current.upper():
                     options.highlighted = i
@@ -587,6 +726,11 @@ else:
             else:
                 if self.rows:
                     options.highlighted = 0
+
+        def on_key(self, event) -> None:
+            jump_to_letter(
+                self._list, [label for label, _, _ in self.rows], event, self._letter_jump
+            )
 
         def action_close(self) -> None:
             self.dismiss(None)
@@ -636,10 +780,41 @@ else:
 
         def __init__(self, start: Optional[str] = None):
             super().__init__()
-            import pathlib
-
-            self.here = pathlib.Path(start or ".").expanduser().resolve()
+            # ``start`` is usually the path opened last time. If it names a
+            # file, open in its directory and highlight it so the common case
+            # -- resume yesterday's macro -- is one Enter away. A remembered
+            # card that has been unplugged must not strand the browser on a
+            # directory that is not there: fall back to the nearest existing
+            # ancestor (the filesystem root included), and only if even that
+            # is missing to the working directory.
+            self.select: Optional[str] = None
+            here = Path(start).expanduser() if start else Path.cwd()
+            if here.is_file():
+                # Resolve symlinks too: ``here`` below is resolved, and the
+                # candidates are built under it, so a remembered path spelled
+                # through a linked directory must be spelled the same way.
+                self.select = os.path.realpath(here)
+                here = here.parent
+            elif not here.is_dir():
+                # Walk up to the nearest existing ancestor, the filesystem
+                # root included: a remembered file may have been renamed on
+                # a still-mounted drive (``D:\hd0.img``), so the root is
+                # far closer to the user's place than the working directory.
+                # Only when even the root is missing -- a removed drive
+                # such as ``E:\`` -- fall back to the working directory.
+                candidate: Optional[Path] = here.parent
+                while candidate is not None and not candidate.is_dir():
+                    if candidate.parent == candidate:  # reached a root that does not exist
+                        candidate = None
+                        break
+                    candidate = candidate.parent
+                here = candidate if candidate is not None else Path.cwd()
+            self.here = here.resolve()
+            # Only the start directory can contain the remembered file, so
+            # only there is it worth realpath-ing every row to find it.
+            self._select_dir: Optional[Path] = self.here if self.select else None
             self.rows: List[tuple] = []
+            self._letter_jump = LetterJumpState()
 
         def compose(self) -> ComposeResult:
             # References, not query_one — see PickFileScreen.compose.
@@ -654,8 +829,6 @@ else:
             self._list.focus()
 
         def _candidates(self) -> List[tuple]:
-            import pathlib
-
             rows: List[tuple] = [("..", "dir", str(self.here.parent))]
             try:
                 entries = sorted(
@@ -674,17 +847,34 @@ else:
                         rows.append((f"{entry.name}   ({size:,} bytes)", "file", str(entry)))
                 except OSError:
                     continue
-            del pathlib
             return rows
 
         def _show(self) -> None:
+            self._letter_jump.reset()
             self.rows = self._candidates()
             options = self._list
             options.clear_options()
             options.add_options([label for label, _, _ in self.rows])
-            self._where.update(f"{self.here}   (enter opens · backspace up · esc cancels)")
-            if self.rows:
-                options.highlighted = 0
+            self._where.update(
+                f"{self.here}   (enter opens · backspace up · letters jump · esc cancels)"
+            )
+            options.highlighted = 0 if self.rows else None
+            if self.select and self.here == self._select_dir:
+                # Only the start directory can contain the remembered file;
+                # elsewhere its realpath comparison would just cost one
+                # filesystem lookup per row for no possible match. Compare
+                # real paths on both sides, so it still matches if either
+                # side reaches the file through a symlink.
+                wanted = os.path.normcase(os.path.realpath(self.select))
+                for i, (_, kind, target) in enumerate(self.rows):
+                    if kind == "file" and os.path.normcase(os.path.realpath(target)) == wanted:
+                        options.highlighted = i
+                        break
+
+        def on_key(self, event) -> None:
+            jump_to_letter(
+                self._list, [label for label, _, _ in self.rows], event, self._letter_jump
+            )
 
         def action_up(self) -> None:
             self.here = self.here.parent
@@ -694,11 +884,9 @@ else:
             self.dismiss(None)
 
         def on_option_list_option_selected(self, event) -> None:
-            import pathlib
-
             _, kind, target = self.rows[event.option_index]
             if kind == "dir":
-                self.here = pathlib.Path(target)
+                self.here = Path(target)
                 self._show()
                 return
             self.dismiss(target)
@@ -718,14 +906,18 @@ else:
         def __init__(self, macros: Sequence[str]):
             super().__init__()
             self.macros = list(macros)
+            self._letter_jump = LetterJumpState()
 
         def compose(self) -> ComposeResult:
             self._list = OptionList(*self.macros)
-            self._list.border_title = "macro to open (esc cancels)"
+            self._list.border_title = "macro to open (letters jump · esc cancels)"
             yield self._list
 
         def on_mount(self) -> None:
             self._list.focus()
+
+        def on_key(self, event) -> None:
+            jump_to_letter(self._list, self.macros, event, self._letter_jump)
 
         def action_cancel(self) -> None:
             self.dismiss(None)
@@ -835,10 +1027,18 @@ else:
         #where  { height: 1; color: $text-muted; }
         #status { height: 1; color: $text; }
         DataTable { height: 1fr; }
-        #pathentry { dock: bottom; height: 3; border: round $accent; }
-        #moveentry { dock: bottom; height: 3; border: round $accent; }
+        #pathentry { height: 3; border: round $accent; }
+        #moveentry { height: 3; border: round $accent; }
         #legend { dock: bottom; height: auto; color: $accent; }
         """
+
+        # The two overlays deliberately have no `dock: bottom`. They sit in the
+        # normal vertical flow after the table, which is enough to put them above
+        # the docked legend, and the table's 1fr yields the rows when one becomes
+        # visible. Docking them made Textual lay them over the legend instead:
+        # only the overlay's top border showed and its input row was hidden
+        # underneath the legend -- the path field could be typed into but not
+        # read. Keeping the overlays in flow is what makes the field whole.
 
         BINDINGS = [
             ("ctrl+c", "quit", "Quit"),
@@ -846,7 +1046,12 @@ else:
             ("B", "bank(-1)", "Bank −"),  # Textual names a shifted letter by its case
             ("m", "mode(1)", "Mode"),
             ("d", "drive(1)", "Drive"),
-            ("e", "edit_path", "Edit path"),
+            ("p", "edit_path", "Path"),
+            # `e` was this action's original key. Kept as an unadvertised alias
+            # so muscle memory and existing notes keep working; `p` is what the
+            # legend and the prompt now teach, because it is the word the user
+            # is thinking ("path"), not "edit".
+            Binding("e", "edit_path", "Path", show=False),
             ("f", "pick_file", "Pick file"),
             ("a", "add", "Add entry"),
             ("o", "move_to", "Move to #"),
@@ -989,7 +1194,7 @@ else:
             self._sync_index()
             self.editor.add()
             self.refresh_rows()
-            self._status("new entry — press e to point it at a file")
+            self._status("new entry — press p to point it at a file")
 
         # -- path editing ---------------------------------------------------
 
@@ -1130,7 +1335,12 @@ else:
                     return
                 self._open_path(path)
 
-            self.push_screen(OpenScreen(), chosen)
+            # Start where the last open left off, with that file highlighted,
+            # so the second launch of the day is Enter rather than a walk back
+            # down the mount point. `remembered_path` is re-read here rather
+            # than cached at start-up: opening a different macro this session
+            # must move the next `ctrl+o` too.
+            self.push_screen(OpenScreen(remembered_path()), chosen)
 
         def _in_background(self, work, done, *, opening: str) -> None:
             """Run ``work()`` off the event loop, then ``done(result_or_exc)``.
@@ -1197,6 +1407,13 @@ else:
             self._in_background(scan, scanned, opening=os.path.basename(path))
 
         def _load(self, source: str) -> None:
+            # Remember the host path, not `image:\member`: the open dialog
+            # browses the host filesystem, and the image is what it can point
+            # at and highlight next time. Recorded before the background read
+            # so a macro that fails to parse is still where the user can find
+            # and fix it.
+            remember_path(parse_source(source)[0])
+
             def built(result):
                 if isinstance(result, (MacError, ImageError, FileNotFoundError, OSError)):
                     self._status(f"cannot open: {result}")
@@ -1339,6 +1556,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         except (MacError, ImageError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
+        remember_path(parse_source(args.source)[0])
     if args.output and parse_source(args.output)[1] is not None:
         print("error: the output must be a plain file, not a path in an image", file=sys.stderr)
         return 1
