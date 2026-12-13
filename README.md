@@ -346,7 +346,9 @@ k2kmaced                      # then ctrl+o to open a .MAC or a disk image
 
 No arguments needed, because the file you want is usually on a card you have just
 plugged in, under a mount point you do not remember, called `BOOT.MAC` inside a
-2 GB image. If you would rather name it up front:
+2 GB image. The browser reopens in the directory you last opened a file from, with
+that file highlighted, so a second launch is usually one `enter`. If you would
+rather name it up front:
 
 ```bash
 k2kmaced hd0.img:'\BOOT.MAC'  # a macro inside an image
@@ -371,7 +373,7 @@ has, which on the instrument is a "Not Found" part-way through booting.
 | `m` | cycle the load mode (Overwrite / Fill / …) |
 | `d` | cycle the source drive |
 | `f` | **browse the disk** and repoint the entry at a file |
-| `e` | type a path by hand instead |
+| `p` | type a path by hand instead (`e` still works) |
 | `o` | **move the entry to a position** |
 | `ctrl+↑` / `ctrl+↓` | nudge it one step |
 | `a` / `delete` | add an entry / remove one |
@@ -384,6 +386,11 @@ has, which on the instrument is a "Not Found" part-way through booting.
 `enter` descends into a folder, `..` or `backspace` comes back out, `enter` on a
 file repoints the current entry at it. It opens in the folder that entry already
 points at, because the usual edit is "same folder, different file".
+
+Every picker — the image's file browser, the startup open dialog and the macro
+chooser — also jumps by letter: `d` goes to the first entry beginning with `d` or
+`D`, press it again for the next such entry, and so on. On a disk with hundreds
+of files this is how you get to `\DRUMKITS\` without paging through the alphabet.
 
 <p align="center">
   <img src="docs/img/k2kmaced_browse_root.png" alt="Browsing the root of a K2000 disk image: directories first, then files" width="88%">
@@ -851,6 +858,7 @@ data is read.
 | `Enter` | Select the highlighted program — the browser **stays open**, so the next one can be auditioned immediately |
 | `Esc` | Close; resume the mirror and refresh it |
 | `/` | Filter by name, ID or PC |
+| `c` | Set the MIDI channel (1–16) for Bank Select + Program Change; Enter applies, Esc cancels |
 | `Esc` in the filter | Clear the filter and return to the table |
 | `r` | Re-list the programs |
 | `s` | Cycle sort: bank/ID → name → RAM/ROM |
@@ -873,7 +881,9 @@ the hundreds digit of the program id:
 
 Both CC0 and CC32 are sent before the PC, because a bare PC stays on the
 current bank. `--channel` picks the MIDI channel (1–16) and is remembered in
-`config.toml` as soon as it is given.
+`config.toml` as soon as it is given. Press `c` in the browser to change it
+without restarting — useful for a multi-timbral setup — and the new channel is
+remembered the same way.
 
 The browser shows the machine's live contents and nothing else: no favourites,
 no capture, no library, and no program is written back. Nothing is persisted,
