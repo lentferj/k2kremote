@@ -57,6 +57,9 @@ class Harness(WorkerDelivery, App):
     def browser_wire_refusal(self):
         return self.refusal
 
+    def set_program_channel(self, channel):
+        self.channel = channel
+
     def master_apply(self, summary, thunk, on_result):
         self.paused_for.append(summary)
         try:
@@ -285,6 +288,77 @@ async def test_selection_enter():
         assert app.screen is screen  # stays open
         status = screen._status_text
         assert status == "selected 100 — bank 01, PC 00, LSB/MSB 01, channel 3"
+
+
+@pytest.mark.asyncio
+async def test_c_changes_the_channel_and_the_next_select_uses_it():
+    """A multi-timbral audition needs another channel without a restart."""
+    rom = Info(ObjectType.Program, 100, 512, False, "ROMPROG        ")
+    bridge = FakeBridge(banks={1: [rom]})
+    app = Harness(bridge=bridge, channel=2)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        screen._table.move_cursor(row=0, animate=False)
+        await pilot.pause()
+
+        await pilot.press("c")
+        await pilot.pause()
+        assert screen._channel_input.display
+        assert screen._channel_input.value == "3"  # displayed 1-based
+
+        screen._channel_input.value = "7"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not screen._channel_input.display
+        assert screen._channel == 6  # stored 0-based
+        assert app.channel == 6
+        assert "channel 7" in str(screen._title.content)
+
+        screen.action_select()
+        await pilot.pause()
+        await pilot.pause()
+        assert bridge.select_calls == [(100, 6)]
+
+
+@pytest.mark.asyncio
+async def test_a_bad_channel_keeps_asking_and_escape_cancels():
+    rom = Info(ObjectType.Program, 100, 512, False, "ROMPROG        ")
+    app = Harness(bridge=FakeBridge(banks={1: [rom]}), channel=2)
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+
+        await pilot.press("c")
+        await pilot.pause()
+        screen._channel_input.value = "17"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert screen._channel_input.display
+        assert "1-16" in screen._status_text
+        assert screen._channel == 2
+
+        screen._channel_input.value = "9"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not screen._channel_input.display
+        assert screen._channel == 2
+        assert "unchanged" in screen._status_text
+
+
+@pytest.mark.asyncio
+async def test_c_while_the_filter_has_focus_is_typed_into_it():
+    """The plain-letter binding must not steal a character from the filter."""
+    app = Harness(bridge=FakeBridge())
+    async with app.run_test() as pilot:
+        screen = await _open(app)
+        assert await _wait_census(pilot, screen)
+        await pilot.press("/")
+        await pilot.pause()
+        await pilot.press("c")
+        await pilot.pause()
+        assert screen._channel_input.display is False
+        assert screen._filter_input.value == "c"
 
 
 # --- 7. enter with filter focus --------------------------------------------

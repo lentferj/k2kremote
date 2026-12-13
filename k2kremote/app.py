@@ -2073,6 +2073,7 @@ class K2KRemoteApp(WorkerDelivery, App):
         manual_refresh: bool = False,
         mirror_panel: bool = True,
         channel: int = 0,
+        config_path: Optional[str] = None,
     ):
         super().__init__()
         self._bridge = bridge
@@ -2088,6 +2089,9 @@ class K2KRemoteApp(WorkerDelivery, App):
         self._mirror_panel = mirror_panel
         # 0-based Program Change wire channel; displayed +1 (as --channel typed).
         self.channel = channel
+        #: Where a channel changed from the program browser is remembered. The
+        #: same file the command line uses, so `--config` stays authoritative.
+        self._config_path = config_path or DEFAULT_CONFIG_PATH
         # --alt-keys: show the F-key alternates (a-h soft keys, Ctrl-chords) in the
         # soft bar + legend, for terminals that swallow the F-keys. The Alt+letter
         # mode chords are left as-is.
@@ -2468,6 +2472,23 @@ class K2KRemoteApp(WorkerDelivery, App):
             self._set_status(f" program browser: {refusal}")
             return
         self.push_screen(ProgramBrowserScreen(self, self.channel))
+
+    def set_program_channel(self, channel: int) -> None:
+        """Use ``channel`` (0-based wire value) for the browser from now on.
+
+        Called by :class:`ProgramBrowserScreen` when the user presses ``c``.
+        The choice is remembered immediately, the same way a ``--channel``
+        typed on the command line is: changing it for one audition must not
+        silently revert on the next launch. Keeping the conversion at the
+        screen/command-line edge means this method only ever sees a validated
+        0-based value, and ``remember_channel`` range-checks it again.
+        """
+        if isinstance(channel, bool) or not isinstance(channel, int) or not 0 <= channel <= 15:
+            raise ValueError(f"channel must be 0-15 (0-based wire value), got {channel!r}")
+        self.channel = channel
+        from k2kremote.midi_bridge import remember_channel
+
+        remember_channel(channel, self._config_path)
 
     def action_master_functions(self) -> None:
         """Open the Master functions tool (delete / move / delete-bank via SysEx)."""
@@ -3107,7 +3128,8 @@ CONTROLS (your keyboard drives the K2000's front panel)
                    (bank, id, name, PC, RAM/ROM) and select one by Bank Select +
                    Program Change on --channel. Enter selects and keeps the
                    browser open; Esc closes and resumes the mirror. / filters,
-                   s cycles the sort, r re-lists. Read-only: nothing is saved.
+                   c changes the MIDI channel (1-16) without a restart, s
+                   cycles the sort, r re-lists. Read-only: nothing is saved.
                    Refused while the mirror is paused (yours or a disk op's) or
                    a confirmation screen is up — resume with p first.
   Alt+x            PANIC — MIDI all-notes-off on all 16 channels.
@@ -3380,6 +3402,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         manual_refresh=args.manual_refresh,
         mirror_panel=not args.no_panel_mirror,
         channel=channel,
+        config_path=args.config or DEFAULT_CONFIG_PATH,
     )
     try:
         app.run()

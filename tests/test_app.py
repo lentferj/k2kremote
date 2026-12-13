@@ -2020,6 +2020,22 @@ async def test_action_program_browser_with_worker_pushes_screen():
         assert app.screen._channel == 3
 
 
+def test_program_browser_channel_change_is_remembered(tmp_path):
+    """`c` must survive the session, like a channel typed on the command line."""
+    from k2kremote.app import K2KRemoteApp
+    from k2kremote.midi_bridge import BridgeConfig
+
+    path = tmp_path / "config.toml"
+    app = K2KRemoteApp(demo=True, channel=2, config_path=str(path))
+    app.set_program_channel(6)
+
+    assert app.channel == 6
+    assert BridgeConfig.load(str(path)).channel == 6
+
+    with pytest.raises(ValueError):
+        app.set_program_channel(16)
+
+
 @pytest.mark.asyncio
 async def test_program_browser_pause_semantics():
     from k2kremote.app import K2KRemoteApp

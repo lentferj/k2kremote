@@ -82,6 +82,9 @@ if TYPE_CHECKING:
 #: progress and partial results visible.
 _BANK_COUNT = 10
 
+#: MIDI channels are 1-16 on screen and 0-15 on the wire.
+_CHANNEL_COUNT = 16
+
 #: Sort modes in cycle order, for ``s`` and for labelling the cycle.
 _SORT_LABELS = ("bank/ID", "name", "RAM/ROM")
 _SORT_BANK_ID = 0
@@ -129,6 +132,7 @@ class ProgramBrowserScreen(ModalScreen):
         Binding("escape", "close", "Close", priority=True),
         Binding("enter", "select", "Select program", priority=True),
         ("/", "focus_filter", "Filter"),
+        ("c", "edit_channel", "Channel"),
         ("r", "refresh", "Re-list programs"),
         ("s", "cycle_sort", "Cycle sort"),
         # Shadows the app's pause binding while this screen is up: resuming the
@@ -144,6 +148,7 @@ class ProgramBrowserScreen(ModalScreen):
                          border: round $accent; background: $surface; }
     #programtitle { text-style: bold; }
     #programfilter { margin: 1 0; }
+    #programchannel { margin: 1 0; }
     #programtable { height: 1fr; min-height: 10; }
     #programdetail { color: $text-muted; margin-top: 1; }
     #programstatus { color: $warning; }
@@ -161,15 +166,16 @@ class ProgramBrowserScreen(ModalScreen):
         # children before compose has settled is a race this project has
         # already lost once (see MacroScreen), and census callbacks can land
         # the moment the first op is queued.
-        self._title = Static(
-            f"Programs — channel {channel + 1}"
-            "  (/ filter · s sort · r re-list · enter select · esc close)",
-            id="programtitle",
-        )
+        self._title = Static(self._title_text(), id="programtitle")
         self._filter_input = Input(
             placeholder="filter by name, ID or PC  (esc clears)",
             id="programfilter",
         )
+        self._channel_input = Input(
+            placeholder="MIDI channel 1-16  (enter applies · esc cancels)",
+            id="programchannel",
+        )
+        self._channel_input.display = False
         self._table: DataTable[Any] = DataTable(id="programtable")
         self._table.cursor_type = "row"
         self._table.add_columns("Bank", "ID", "Name", "PC", "LSB", "MSB", "Loc")
@@ -224,10 +230,17 @@ class ProgramBrowserScreen(ModalScreen):
         #: screen is in fact mounting. ``_is_current`` accepts either flag.
         self._mounting = False
 
+    def _title_text(self) -> str:
+        return (
+            f"Programs — channel {self._channel + 1}"
+            "  (/ filter · c channel · s sort · r re-list · enter select · esc close)"
+        )
+
     def compose(self) -> ComposeResult:
         with Container(id="programbrowserbox"):
             yield self._title
             yield self._filter_input
+            yield self._channel_input
             yield self._table
             yield self._detail
             yield self._status
@@ -268,6 +281,49 @@ class ProgramBrowserScreen(ModalScreen):
         if not self._is_closed:
             self._filter_input.focus()
 
+    def action_edit_channel(self) -> None:
+        """``c`` — type the 1-based MIDI channel for Bank Select + PC.
+
+        The browser can outlive many auditions, and a multi-timbral setup can
+        need a different channel between them. Refusing that without a restart
+        is why this exists; the value is applied by Enter and remembered by
+        the host app, exactly like ``--channel``.
+        """
+        if self._is_closed:
+            return
+        self._channel_input.value = str(self._channel + 1)
+        self._channel_input.display = True
+        self._channel_input.focus()
+        self._channel_input.cursor_position = len(self._channel_input.value)
+        self._set_status(f"MIDI channel for Bank Select + PC (1-16), currently {self._channel + 1}")
+
+    def _apply_channel(self) -> None:
+        """Validate and apply the typed 1-based channel, or keep asking."""
+        text = self._channel_input.value.strip()
+        if not text.isdigit() or not 1 <= int(text) <= _CHANNEL_COUNT:
+            self._set_status(f"channel must be 1-{_CHANNEL_COUNT}, not {text!r}")
+            return
+        channel = int(text) - 1
+        if channel != self._channel:
+            self._channel = channel
+            setter = getattr(self._host_app, "set_program_channel", None)
+            if callable(setter):
+                setter(channel)
+            else:
+                # A stand-in host in a test still gets the new value, so a
+                # later selection made through it cannot use the old one.
+                self._host_app.channel = channel
+            self._title.update(self._title_text())
+            self._update_detail()
+        self._channel_input.display = False
+        self._table.focus()
+        self._set_status(f"program change channel {channel + 1}")
+
+    def _cancel_channel(self) -> None:
+        self._channel_input.display = False
+        self._table.focus()
+        self._set_status(f"channel unchanged — still {self._channel + 1}")
+
     def action_cycle_sort(self) -> None:
         """``s`` — cycle bank/ID -> name -> RAM/ROM, keeping the cursor put."""
         if self._is_closed:
@@ -296,6 +352,9 @@ class ProgramBrowserScreen(ModalScreen):
         so the paused mirror cannot race the Bank Select / PC messages.
         """
         if self._is_closed:
+            return
+        if self._channel_input.display:
+            self._apply_channel()
             return
         if self._filter_input.has_focus:
             self._table.focus()
@@ -354,6 +413,9 @@ class ProgramBrowserScreen(ModalScreen):
         """
         if self._is_closed:
             return
+        if self._channel_input.display:
+            self._cancel_channel()
+            return
         if self._filter_input.has_focus:
             # Assigning the value fires Input.Changed, which rebuilds; the
             # explicit rebuild keeps this correct even if that changes.
@@ -373,11 +435,13 @@ class ProgramBrowserScreen(ModalScreen):
             self._rebuild_table()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        # Enter in the filter returns focus to the table (see action_select,
+        # Enter in either input returns focus to the table (see action_select,
         # which normally intercepts the key first at priority). Stop the
         # event either way so the host app's own input handling never runs.
         event.stop()
-        if event.input is self._filter_input:
+        if event.input is self._channel_input:
+            self._apply_channel()
+        elif event.input is self._filter_input:
             self._table.focus()
 
     # -- table cursor --------------------------------------------------------
